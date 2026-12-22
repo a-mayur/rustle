@@ -1,17 +1,17 @@
 <?xml version="1.0"?>
-<!-- Unraid template for Rustle. Replace OWNER with the Docker Hub / GitHub account that publishes the image. -->
+<!-- Unraid template for Rustle. -->
 <Container version="2">
   <Name>Rustle</Name>
-  <Repository>OWNER/rustle:latest</Repository>
-  <Registry>https://hub.docker.com/r/OWNER/rustle</Registry>
+  <Repository>ghcr.io/a-mayur/rustle:latest</Repository>
+  <Registry>https://github.com/a-mayur/rustle/pkgs/container/rustle</Registry>
   <Network>bridge</Network>
   <Privileged>false</Privileged>
-  <Support>https://github.com/OWNER/rustle/issues</Support>
-  <Project>https://github.com/OWNER/rustle</Project>
+  <Support>https://github.com/a-mayur/rustle/issues</Support>
+  <Project>https://github.com/a-mayur/rustle</Project>
   <Overview>Rustle is a fast download manager written in Rust. Each download uses parallel connections that rebalance while it runs, and resumes after restarts. Control it from the web UI or the API.</Overview>
   <Category>Downloaders: Tools:</Category>
   <WebUI>http://[IP]:[PORT:8760]/</WebUI>
-  <TemplateURL>https://raw.githubusercontent.com/OWNER/rustle/main/docker/unraid/rustle.xml</TemplateURL>
+  <TemplateURL>https://raw.githubusercontent.com/a-mayur/rustle/main/docker/unraid/rustle.xml</TemplateURL>
   <Config Name="Web UI port" Target="8760" Default="8760" Mode="tcp" Description="Port for the web UI and API." Type="Port" Display="always" Required="true" Mask="false">8760</Config>
   <Config Name="Downloads" Target="/downloads" Default="/mnt/user/downloads" Mode="rw" Description="Where finished downloads are saved." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/downloads</Config>
   <Config Name="Config" Target="/config" Default="/mnt/user/appdata/rustle" Mode="rw" Description="Rustle state: download list, resume data, login." Type="Path" Display="advanced" Required="true" Mask="false">/mnt/user/appdata/rustle</Config>

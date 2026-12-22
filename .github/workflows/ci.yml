@@ -110,12 +110,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: gh release create "$GITHUB_REF_NAME" out/* --verify-tag --title "Rustle $GITHUB_REF_NAME" --generate-notes
 
-  # Multi-arch server image on Docker Hub. Needs repository secrets
-  # DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (a Docker Hub access token).
+  # Multi-arch server image on GitHub's registry, ghcr.io/<owner>/<repo>.
   # Tag v1.2.3 pushes :1.2.3 and :latest.
   docker:
     needs: [lint, build]
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
@@ -130,13 +132,14 @@ jobs:
           tar -xzf out/rustle-*-linux-arm64.tar.gz -C dist/arm64 --strip-components 1
       - id: tags
         env:
-          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/rustle
+          IMAGE: ghcr.io/${{ github.repository }}
         run: echo "tags=$IMAGE:${GITHUB_REF_NAME#v},$IMAGE:latest" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
       - uses: docker/build-push-action@v7
         with:
           context: .

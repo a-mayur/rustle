@@ -92,10 +92,9 @@ The image holds one static binary and a CA bundle: about 13 MB, on `scratch`, fo
 `linux/amd64` and `linux/arm64` (Raspberry Pi 4 and 5 on 64-bit OS).
 
 ```bash
-docker run -d --name rustle -p 8760:8760 -e RUSTLE_PASSWORD='choose a password' -v /mnt/user/appdata/rustle:/config -v /mnt/user/downloads:/downloads OWNER/rustle:latest
+docker run -d --name rustle -p 8760:8760 -e RUSTLE_PASSWORD='choose a password' -v /mnt/user/appdata/rustle:/config -v /mnt/user/downloads:/downloads ghcr.io/a-mayur/rustle:latest
 ```
 
-Replace `OWNER` with the Docker Hub account that publishes the image.
 On Unraid, use the template in `docker/unraid/rustle.xml`.
 
 | Variable | Default | Meaning |
@@ -205,7 +204,7 @@ curl -b jar http://SERVER:8760/api/downloads
 
 ### Building the image
 
-Every release also pushes the image to Docker Hub (see [Releases](#releases)).
+Every release also pushes the image to `ghcr.io/a-mayur/rustle` (see [Releases](#releases)).
 
 To build the amd64 image locally, build the web UI first:
 
@@ -298,9 +297,10 @@ GitHub release `v0.0.3` with these files:
 | `rustle-0.0.3-macos-arm64.dmg`, `rustle-0.0.3-macos-x64.dmg` | both programs, for Apple Silicon and Intel |
 | `rustle-0.0.3-linux-x64.tar.gz`, `rustle-0.0.3-linux-arm64.tar.gz` | both programs, static |
 
-It also pushes the Docker image as `:0.0.3` and `:latest`. Add two repository secrets first:
-`DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (a Docker Hub access token with write access).
-Without them the `docker` job fails, but the GitHub release is still created.
+It also pushes the Docker image to `ghcr.io/a-mayur/rustle` as `:0.0.3` and `:latest`. No
+secrets are needed. GitHub makes a new package private, so nobody else can pull it at first.
+Make it public once, after the first release: open the package from the repository page, then
+**Package settings > Danger Zone > Change visibility > Public**.
 
 The programs are not code-signed. Windows SmartScreen warns on first start. macOS blocks
 them until you copy them out of the `.dmg` and clear the download flag:
