@@ -1,0 +1,16 @@
+[package]
+name = "rustle-cli"
+description = "Rustle command-line client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "rustle"
+path = "src/main.rs"
+
+[dependencies]
+rustle-core = { path = "../rustle-core" }
+reqwest.workspace = true
+tokio.workspace = true

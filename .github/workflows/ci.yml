@@ -1,0 +1,146 @@
+name: Release
+
+# Runs only for version tags such as v0.0.3. The tag is the version of the release.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      # rustle-server embeds the built web UI, so it must exist before cargo runs.
+      - run: npm ci && npm test && npm run build
+        working-directory: web
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets -- -D warnings
+
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-latest, target: x86_64-unknown-linux-musl, test: true }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, test: true }
+          - { name: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc, test: true }
+          - { name: macos-arm64, os: macos-latest, target: aarch64-apple-darwin, test: true }
+          # Intel Mac binary is cross-built on the Apple Silicon runner, so its tests run on aarch64 only.
+          - { name: macos-x64, os: macos-latest, target: x86_64-apple-darwin, test: false }
+    defaults:
+      run:
+        shell: bash
+    env:
+      BIN: target/${{ matrix.target }}/release
+      PLATFORM: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Take the version from the tag
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          sed -i.bak "s/^version = .*/version = \"$VERSION\"/" Cargo.toml
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      # rustle-server embeds the built web UI, so it must exist before cargo runs.
+      - run: npm ci && npm run build
+        working-directory: web
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - if: matrix.test
+        run: cargo test --target ${{ matrix.target }}
+      - run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package .tar.gz
+        if: runner.os == 'Linux'
+        run: |
+          DIR="rustle-$VERSION-$PLATFORM"
+          mkdir -p "$DIR" out
+          cp "$BIN/rustle" "$BIN/rustle-server" README.md LICENSE "$DIR"
+          tar -czf "out/$DIR.tar.gz" "$DIR"
+      - name: Package .exe
+        if: runner.os == 'Windows'
+        run: |
+          mkdir -p out
+          cp "$BIN/rustle.exe" "out/rustle-$VERSION-$PLATFORM.exe"
+          cp "$BIN/rustle-server.exe" "out/rustle-server-$VERSION-$PLATFORM.exe"
+      - name: Package .dmg
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dmg out
+          cp "$BIN/rustle" "$BIN/rustle-server" README.md LICENSE dmg
+          hdiutil create -volname "Rustle $VERSION" -srcfolder dmg -format UDZO "out/rustle-$VERSION-$PLATFORM.dmg"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rustle-${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  # GitHub release named after the tag, with every packaged file attached.
+  release:
+    needs: [lint, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" out/* --verify-tag --title "Rustle $GITHUB_REF_NAME" --generate-notes
+
+  # Multi-arch server image on Docker Hub. Needs repository secrets
+  # DOCKERHUB_USERNAME and DOCKERHUB_TOKEN (a Docker Hub access token).
+  # Tag v1.2.3 pushes :1.2.3 and :latest.
+  docker:
+    needs: [lint, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: rustle-linux-*
+          path: out
+          merge-multiple: true
+      - name: Unpack the server binaries
+        run: |
+          mkdir -p dist/amd64 dist/arm64
+          tar -xzf out/rustle-*-linux-x64.tar.gz -C dist/amd64 --strip-components 1
+          tar -xzf out/rustle-*-linux-arm64.tar.gz -C dist/arm64 --strip-components 1
+      - id: tags
+        env:
+          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/rustle
+        run: echo "tags=$IMAGE:${GITHUB_REF_NAME#v},$IMAGE:latest" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.tags }}

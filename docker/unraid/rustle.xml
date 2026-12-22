@@ -1,0 +1,22 @@
+<?xml version="1.0"?>
+<!-- Unraid template for Rustle. Replace OWNER with the Docker Hub / GitHub account that publishes the image. -->
+<Container version="2">
+  <Name>Rustle</Name>
+  <Repository>OWNER/rustle:latest</Repository>
+  <Registry>https://hub.docker.com/r/OWNER/rustle</Registry>
+  <Network>bridge</Network>
+  <Privileged>false</Privileged>
+  <Support>https://github.com/OWNER/rustle/issues</Support>
+  <Project>https://github.com/OWNER/rustle</Project>
+  <Overview>Rustle is a fast download manager written in Rust. Each download uses parallel connections that rebalance while it runs, and resumes after restarts. Control it from the web UI or the API.</Overview>
+  <Category>Downloaders: Tools:</Category>
+  <WebUI>http://[IP]:[PORT:8760]/</WebUI>
+  <TemplateURL>https://raw.githubusercontent.com/OWNER/rustle/main/docker/unraid/rustle.xml</TemplateURL>
+  <Config Name="Web UI port" Target="8760" Default="8760" Mode="tcp" Description="Port for the web UI and API." Type="Port" Display="always" Required="true" Mask="false">8760</Config>
+  <Config Name="Downloads" Target="/downloads" Default="/mnt/user/downloads" Mode="rw" Description="Where finished downloads are saved." Type="Path" Display="always" Required="true" Mask="false">/mnt/user/downloads</Config>
+  <Config Name="Config" Target="/config" Default="/mnt/user/appdata/rustle" Mode="rw" Description="Rustle state: download list, resume data, login." Type="Path" Display="advanced" Required="true" Mask="false">/mnt/user/appdata/rustle</Config>
+  <Config Name="Password" Target="RUSTLE_PASSWORD" Default="" Description="Sign-in password for the first start, at least 8 characters. Ignored once a password is stored. To change it later, use the web UI or run: docker exec -i Rustle /rustle-server passwd" Type="Variable" Display="always" Required="true" Mask="true"></Config>
+  <Config Name="PUID" Target="PUID" Default="99" Description="User id that owns downloaded files (99 = nobody)." Type="Variable" Display="advanced" Required="true" Mask="false">99</Config>
+  <Config Name="PGID" Target="PGID" Default="100" Description="Group id that owns downloaded files (100 = users)." Type="Variable" Display="advanced" Required="true" Mask="false">100</Config>
+  <Config Name="UMASK" Target="UMASK" Default="022" Description="File creation mask, octal." Type="Variable" Display="advanced" Required="true" Mask="false">022</Config>
+</Container>

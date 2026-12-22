@@ -1,0 +1,13 @@
+[package]
+name = "rustle-core"
+description = "Rustle download engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+tokio.workspace = true
