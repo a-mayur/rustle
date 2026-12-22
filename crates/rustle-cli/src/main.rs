@@ -6,8 +6,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use rustle_core::{
-    DEFAULT_CONNECTIONS, Engine, EngineConfig, MAX_CONNECTIONS, Options, Progress, Status,
-    file_name_from_url,
+    DEFAULT_CONNECTIONS, Engine, EngineConfig, MAX_CONNECTIONS, Progress, Status,
+    file_name_from_url, format_size,
 };
 
 const USAGE: &str = "usage:
@@ -93,53 +93,31 @@ fn db_path() -> Result<PathBuf, String> {
     if let Some(p) = std::env::var_os("RUSTLE_DB") {
         return Ok(PathBuf::from(p));
     }
-    let env = |k| std::env::var_os(k).map(PathBuf::from);
-    let base = if cfg!(windows) {
-        env("LOCALAPPDATA")
-    } else if cfg!(target_os = "macos") {
-        env("HOME").map(|h| h.join("Library/Application Support"))
-    } else {
-        env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local/share")))
-    };
-    base.map(|b| b.join("rustle").join("state.db"))
+    rustle_core::data_dir()
+        .map(|d| d.join("state.db"))
         .ok_or("cannot find a data directory; set RUSTLE_DB".to_string())
 }
 
-fn human(bytes: f64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = bytes;
-    let mut i = 0;
-    while v >= 1000.0 && i < UNITS.len() - 1 {
-        v /= 1000.0;
-        i += 1;
-    }
-    format!("{v:.1} {}", UNITS[i])
-}
-
 fn progress_line(p: &Progress, bytes_per_sec: f64) -> String {
-    let speed = human(bytes_per_sec);
+    let speed = format_size(bytes_per_sec as u64);
     let conns = p.connections;
     match p.total {
         Some(t) if t > 0 => format!(
             "{:5.1}%  {} / {}  {speed}/s  {conns} conn",
             p.downloaded as f64 * 100.0 / t as f64,
-            human(p.downloaded as f64),
-            human(t as f64)
+            format_size(p.downloaded),
+            format_size(t)
         ),
-        _ => format!("{}  {speed}/s  {conns} conn", human(p.downloaded as f64)),
+        _ => format!("{}  {speed}/s  {conns} conn", format_size(p.downloaded)),
     }
 }
 
 fn engine(limit: Option<u64>) -> Result<Engine, String> {
-    let client = reqwest::Client::builder()
-        .user_agent(concat!("rustle/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(30));
     let config = EngineConfig {
         limit,
         ..EngineConfig::default()
     };
-    Engine::new(client, &db_path()?, config).map_err(|e| e.to_string())
+    Engine::new(rustle_core::http_client(), &db_path()?, config).map_err(|e| e.to_string())
 }
 
 async fn get(
@@ -153,12 +131,8 @@ async fn get(
     let start = Instant::now();
     let mut last = (start, None::<u64>);
     let mut stderr = std::io::stderr();
-    let opts = Options {
-        connections,
-        limit: None,
-    };
     let n = engine
-        .download(&url, &output, opts, |p| {
+        .download(&url, &output, connections, |p| {
             let (t, prev) = last;
             if tty && t.elapsed() >= Duration::from_millis(500) {
                 let speed = prev.map_or(0.0, |b| {
@@ -178,7 +152,7 @@ async fn get(
     eprintln!(
         "saved {} ({}) in {:.1}s",
         output.display(),
-        human(n as f64),
+        format_size(n),
         start.elapsed().as_secs_f64()
     );
     Ok(())
@@ -193,7 +167,7 @@ fn list() -> Result<(), String> {
                 _ => "partial".to_string(),
             },
         };
-        let size = r.total.map_or("?".to_string(), |t| human(t as f64));
+        let size = r.total.map_or("?".to_string(), format_size);
         println!(
             "{:>4}  {:>7}  {:>9}  {}  {}",
             r.id, state, size, r.dest, r.url
@@ -303,11 +277,5 @@ mod tests {
         assert_eq!(parse_rate("1.5M"), Ok(1_500_000));
         assert_eq!(parse_rate("2g"), Ok(2_000_000_000));
         assert_eq!(parse_rate("1234"), Ok(1234));
-    }
-
-    #[test]
-    fn human_units() {
-        assert_eq!(human(999.0), "999.0 B");
-        assert_eq!(human(1_500_000.0), "1.5 MB");
     }
 }

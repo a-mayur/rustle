@@ -138,19 +138,27 @@ impl Auth {
 
     /// Check the password and return a new session token. Slow (argon2): call off the async runtime.
     pub fn login(&self, password: &str) -> Result<String, LoginError> {
+        // Locked to the end: guesses at the same time must count one after another, and each
+        // password check needs 19 MiB of memory.
+        let mut failures = self.failures.lock().unwrap();
+        while failures
+            .front()
+            .is_some_and(|t| t.elapsed() > FAILURE_WINDOW)
         {
-            let mut f = self.failures.lock().unwrap();
-            while f.front().is_some_and(|t| t.elapsed() > FAILURE_WINDOW) {
-                f.pop_front();
-            }
-            if f.len() >= MAX_FAILURES {
-                return Err(LoginError::TooManyAttempts);
-            }
+            failures.pop_front();
+        }
+        if failures.len() >= MAX_FAILURES {
+            return Err(LoginError::TooManyAttempts);
         }
         if !self.check_password(password)? {
-            self.failures.lock().unwrap().push_back(Instant::now());
+            failures.push_back(Instant::now());
             return Err(LoginError::WrongPassword);
         }
+        Ok(self.new_session()?)
+    }
+
+    /// Sign in without a password check and return the session token.
+    pub fn new_session(&self) -> rusqlite::Result<String> {
         let token = new_token();
         let c = self.db.lock().unwrap();
         c.execute("DELETE FROM sessions WHERE expires_at < ?1", [now()])?;
@@ -267,6 +275,22 @@ mod tests {
             a.login("correct horse"),
             Err(LoginError::TooManyAttempts)
         ));
+    }
+
+    #[test]
+    fn guesses_at_the_same_time_are_throttled() {
+        let a = auth("parallel");
+        a.set_password("correct horse").unwrap();
+        let guess = || matches!(a.login("bad"), Err(LoginError::WrongPassword));
+        let checked = std::thread::scope(|s| {
+            let guesses: Vec<_> = (0..40).map(|_| s.spawn(guess)).collect();
+            guesses
+                .into_iter()
+                .map(|g| g.join().unwrap())
+                .filter(|&c| c)
+                .count()
+        });
+        assert_eq!(checked, MAX_FAILURES);
     }
 
     #[test]

@@ -25,8 +25,9 @@ jobs:
       # rustle-server embeds the built web UI, so it must exist before cargo runs.
       - run: npm ci && npm test && npm run build
         working-directory: web
+      - run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev
       - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets -- -D warnings
 
   build:
     name: ${{ matrix.name }}
@@ -88,21 +89,114 @@ jobs:
           mkdir -p dmg out
           cp "$BIN/rustle" "$BIN/rustle-server" README.md LICENSE dmg
           hdiutil create -volname "Rustle $VERSION" -srcfolder dmg -format UDZO "out/rustle-$VERSION-$PLATFORM.dmg"
+
+      - name: Build the desktop app
+        if: runner.os != 'Linux'
+        run: |
+          cargo build --release --target ${{ matrix.target }} -p rustle-desktop
+          cargo build --release --target ${{ matrix.target }} -p rustle-core --example testserver
+      - name: Test the desktop app
+        if: runner.os != 'Linux' && matrix.test
+        run: cargo test --target ${{ matrix.target }} -p rustle-desktop
+      - name: Package the desktop app as an installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: 'iscc /Qp "/DVersion=$env:VERSION" "/DBinary=$PWD\$env:BIN\rustle-desktop.exe" "/O$PWD\out" "/Frustle-desktop-$env:VERSION-$env:PLATFORM-setup" packaging\windows.iss'
+      - name: Package the desktop app as a disk image
+        if: runner.os == 'macOS'
+        run: bash packaging/macos.sh "$BIN/rustle-desktop" "$VERSION" "out/rustle-desktop-$VERSION-$PLATFORM.dmg"
+
+      # Install the package and start it, as a user would.
+      - name: Try the installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Start-Process -Wait "out\rustle-desktop-$env:VERSION-$env:PLATFORM-setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES"
+          python packaging\smoke.py "$env:LOCALAPPDATA\Programs\Rustle\rustle-desktop.exe" "$env:BIN\examples\testserver.exe"
+      - name: Try the disk image
+        if: runner.os == 'macOS' && matrix.test
+        run: |
+          hdiutil attach "out/rustle-desktop-$VERSION-$PLATFORM.dmg"
+          cp -R /Volumes/Rustle/Rustle.app /Applications
+          python3 packaging/smoke.py /Applications/Rustle.app/Contents/MacOS/rustle-desktop "$BIN/examples/testserver"
+      # Screenshots are for the README. They are kept with the run and are not part of the release.
+      - name: Take a screenshot (Windows)
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          Start-Sleep 3
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $size = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Size
+          $image = New-Object System.Drawing.Bitmap $size.Width, $size.Height
+          [System.Drawing.Graphics]::FromImage($image).CopyFromScreen(0, 0, 0, 0, $size)
+          $image.Save("$PWD\screenshot.png")
+      - name: Take a screenshot (macOS)
+        if: runner.os == 'macOS' && matrix.test
+        continue-on-error: true
+        run: screencapture -x screenshot.png
+      - uses: actions/upload-artifact@v7
+        if: runner.os != 'Linux' && matrix.test
+        with:
+          name: screenshot-${{ matrix.name }}
+          path: screenshot.png
+          if-no-files-found: warn
+
       - uses: actions/upload-artifact@v7
         with:
           name: rustle-${{ matrix.name }}
           path: out/*
           if-no-files-found: error
 
+  # The Linux desktop app links to the system's libraries, so it is built on the oldest Ubuntu
+  # that GitHub offers. It then also runs on newer systems, Debian 12 and Raspberry Pi OS.
+  desktop-linux:
+    name: desktop-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-22.04, arch: amd64 }
+          - { name: linux-arm64, os: ubuntu-22.04-arm, arch: arm64 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Take the version from the tag
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          sed -i "s/^version = .*/version = \"$VERSION\"/" Cargo.toml
+          echo "DEB=out/rustle-desktop-$VERSION-${{ matrix.name }}.deb" >> "$GITHUB_ENV"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+      - run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev xvfb
+      - run: cargo test -p rustle-desktop
+      - run: cargo build --release -p rustle-desktop
+      - run: cargo build --release -p rustle-core --example testserver
+      - name: Package .deb
+        run: |
+          mkdir out
+          bash packaging/linux.sh target/release/rustle-desktop "$VERSION" ${{ matrix.arch }} "$DEB"
+      - name: Try the package
+        run: |
+          sudo apt-get install -y "./$DEB"
+          xvfb-run python3 packaging/smoke.py /usr/bin/rustle-desktop target/release/examples/testserver
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rustle-desktop-${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
   # GitHub release named after the tag, with every packaged file attached.
   release:
-    needs: [lint, build]
+    needs: [lint, build, desktop-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
+          pattern: rustle-*
           path: out
           merge-multiple: true
       - env:
@@ -113,7 +207,7 @@ jobs:
   # Multi-arch server image on GitHub's registry, ghcr.io/<owner>/<repo>.
   # Tag v1.2.3 pushes :1.2.3 and :latest.
   docker:
-    needs: [lint, build]
+    needs: [lint, build, desktop-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -135,6 +229,16 @@ jobs:
           IMAGE: ghcr.io/${{ github.repository }}
         run: echo "tags=$IMAGE:${GITHUB_REF_NAME#v},$IMAGE:latest" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v4
+      # Start the image before anyone can pull it. This machine can only run the amd64 one.
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: rustle:test
+      - name: Try the image
+        run: bash docker/smoke.sh rustle:test
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Rustle
+Comment=Download manager with parallel connections
+Exec=rustle-desktop
+Icon=rustle
+Categories=Network;FileTransfer;
+StartupWMClass=rustle-desktop

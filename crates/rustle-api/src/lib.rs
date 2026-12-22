@@ -46,7 +46,9 @@ impl From<Error> for ApiError {
         let status = match e {
             Error::Invalid(_) => StatusCode::BAD_REQUEST,
             Error::NotFound(_) => StatusCode::NOT_FOUND,
-            Error::Exists(_) | Error::UnknownPart(_) => StatusCode::CONFLICT,
+            Error::Exists(_) | Error::UnknownPart(_) | Error::CannotResume(_) => {
+                StatusCode::CONFLICT
+            }
             Error::Status(_) | Error::Http(_) | Error::FileChanged | Error::RangeIgnored => {
                 StatusCode::BAD_GATEWAY
             }
@@ -226,12 +228,7 @@ async fn change_password(
         }
         auth.set_password(&b.new)
             .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
-        auth.login(&b.new).map_err(|_| {
-            ApiError(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "password changed but sign-in failed".into(),
-            )
-        })
+        Ok(auth.new_session()?)
     })
     .await??;
     let cookie = set_cookie(&headers, &result, auth::SESSION_DAYS * 86_400);
@@ -321,8 +318,29 @@ async fn get_one(State(st): St, Path(id): Path<i64>) -> ApiResult<Json<rustle_co
     Ok(Json(st.manager.get(id)?))
 }
 
-async fn pause(State(st): St, Path(id): Path<i64>) -> ApiResult<Json<rustle_core::Job>> {
-    Ok(Json(st.manager.pause(id).await?))
+/// Finish `work` also when the browser goes away. A request that is dropped half way would
+/// leave a download that is shown as running and cannot be paused or resumed.
+async fn to_the_end<T: Send + 'static>(
+    work: impl Future<Output = Result<T, Error>> + Send + 'static,
+) -> ApiResult<T> {
+    let result = tokio::spawn(work).await;
+    Ok(result.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??)
+}
+
+#[derive(Deserialize)]
+struct PauseQuery {
+    discard: Option<bool>,
+}
+
+/// 409 when the server cannot resume the download, unless `discard` allows to lose its data.
+async fn pause(
+    State(st): St,
+    Path(id): Path<i64>,
+    Query(q): Query<PauseQuery>,
+) -> ApiResult<Json<rustle_core::Job>> {
+    let discard = q.discard.unwrap_or(false);
+    let job = to_the_end(async move { st.manager.pause(id, discard).await }).await?;
+    Ok(Json(job))
 }
 
 async fn resume(State(st): St, Path(id): Path<i64>) -> ApiResult<Json<rustle_core::Job>> {
@@ -339,9 +357,8 @@ async fn remove(
     Path(id): Path<i64>,
     Query(q): Query<RemoveQuery>,
 ) -> ApiResult<StatusCode> {
-    st.manager
-        .remove(id, q.delete_file.unwrap_or(false))
-        .await?;
+    let delete_file = q.delete_file.unwrap_or(false);
+    to_the_end(async move { st.manager.remove(id, delete_file).await }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -350,17 +367,26 @@ struct ProbeBody {
     url: String,
 }
 
-async fn probe(State(st): St, Json(b): Json<ProbeBody>) -> ApiResult<Json<rustle_core::Probe>> {
-    Ok(Json(st.manager.engine().probe(&b.url).await?))
+async fn probe(State(st): St, Json(b): Json<ProbeBody>) -> ApiResult<Json<serde_json::Value>> {
+    let p = st.manager.engine().probe(&b.url).await?;
+    Ok(Json(json!({
+        "total": p.total,
+        "ranges": p.ranges,
+        "resumable": p.resumable(),
+        "etag": p.etag,
+        "last_modified": p.last_modified,
+    })))
 }
 
-/// WebSocket: sends the full download list as JSON once a second, until the caller is signed out.
+/// WebSocket: checks the download list once a second and sends it as JSON when it changed,
+/// until the caller is signed out.
 async fn events(State(st): St, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
     ws.on_upgrade(move |socket| stream_events(socket, st, headers))
 }
 
 async fn stream_events(mut socket: WebSocket, st: Arc<AppState>, headers: HeaderMap) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut sent = String::new();
     loop {
         tokio::select! {
             _ = tick.tick() => {
@@ -371,7 +397,15 @@ async fn stream_events(mut socket: WebSocket, st: Arc<AppState>, headers: Header
                     Ok(jobs) => json!({ "downloads": jobs }),
                     Err(e) => json!({ "error": e.to_string() }),
                 };
-                if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
+                let text = msg.to_string();
+                let message = if text == sent {
+                    // Keeps the connection open: proxies close one that is silent for a minute.
+                    Message::Ping(Default::default())
+                } else {
+                    sent.clone_from(&text);
+                    Message::Text(text.into())
+                };
+                if socket.send(message).await.is_err() {
                     return;
                 }
             }

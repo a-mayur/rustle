@@ -55,7 +55,7 @@ label.check input { width: 20px; min-height: 20px; height: 20px; accent-color: v
 .field-error { color: var(--bad); font-size: 14px; overflow-wrap: anywhere; }
 
 .brand { display: flex; align-items: center; gap: 10px; font-size: 17px; font-weight: 650; }
-.brand .ic { width: 28px; height: 28px; padding: 5px; border-radius: 8px; background: var(--accent); color: var(--on-accent); stroke-width: 3; }
+.brand img { width: 34px; height: 34px; }
 
 .center { min-height: 100dvh; display: grid; place-items: center; padding: 16px; }
 .card {

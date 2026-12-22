@@ -74,10 +74,13 @@ async fn pause_resume_and_restart() {
             let m = manager(&dd);
             let job = m.add(&url, None, None, Some(4)).unwrap();
             tokio::time::sleep(Duration::from_millis(1300)).await;
-            let paused = m.pause(job.id).await.unwrap();
+            let paused = m.pause(job.id, false).await.unwrap();
             assert_eq!(paused.status, JobStatus::Paused);
             assert!(paused.downloaded > 0, "nothing saved before pause");
-            assert!(matches!(m.pause(job.id).await, Err(Error::Invalid(_))));
+            assert!(matches!(
+                m.pause(job.id, false).await,
+                Err(Error::Invalid(_))
+            ));
             m.resume(job.id).unwrap();
             tokio::time::sleep(Duration::from_millis(1300)).await;
             job.id
@@ -227,4 +230,120 @@ async fn bad_input_is_rejected() {
         m.add(url, Some("dup.bin"), None, Some(4)),
         Err(Error::Exists(_))
     ));
+}
+
+#[tokio::test]
+async fn changing_the_downloads_folder_keeps_existing_downloads() {
+    let s = Server::start(Config::new(MB), 0);
+    let d = dir("moved");
+    let m = manager(&d);
+    let old = m.add(&s.url("a.bin"), None, None, None).unwrap();
+    wait_for(&m, old.id, JobStatus::Done).await;
+
+    m.set_downloads_dir(&d.join("new")).unwrap();
+    let new = m.add(&s.url("a.bin"), None, Some("sub"), None).unwrap();
+    wait_for(&m, new.id, JobStatus::Done).await;
+    verify_file(&d.join("dl/a.bin"), MB);
+    verify_file(&d.join("new/sub/a.bin"), MB);
+    assert_eq!(new.folder, "sub");
+    // The old download now lies outside the downloads folder, so its full path is shown.
+    let shown = m.get(old.id).unwrap().folder;
+    assert!(Path::new(&shown).is_absolute(), "{shown}");
+}
+
+/// The jobs table as another program sees it.
+fn database(d: &Path) -> rusqlite::Connection {
+    rusqlite::Connection::open(d.join("state.db")).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_file_is_never_left_paused() {
+    let s = Server::start(Config::new(MB), 0);
+    let d = dir("finishing");
+    let m = manager(&d);
+    // Pauses at many moments around the end of the download.
+    for i in 0..150 {
+        let name = format!("{i}.bin");
+        let id = m.add(&s.url(&name), None, None, None).unwrap().id;
+        tokio::time::sleep(Duration::from_micros(2000 + i * 120)).await;
+        let Ok(job) = m.pause(id, false).await else {
+            continue;
+        };
+        let complete = d.join("dl").join(&name).exists();
+        assert_eq!(
+            job.status == JobStatus::Done,
+            complete,
+            "pause {i}: {job:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_crash_after_the_last_byte_is_noticed() {
+    let s = Server::start(Config::new(MB), 0);
+    let d = dir("crash");
+    let m = manager(&d);
+    let id = m.add(&s.url("f.bin"), None, None, None).unwrap().id;
+    wait_for(&m, id, JobStatus::Done).await;
+    // The state right after the file got its final name.
+    database(&d)
+        .execute("UPDATE jobs SET status = 'running', total = NULL", [])
+        .unwrap();
+
+    let m = manager(&d);
+    m.restore().unwrap();
+    let job = wait_for(&m, id, JobStatus::Done).await;
+    assert_eq!(job.total, Some(MB));
+    verify_file(&d.join("dl/f.bin"), MB);
+}
+
+#[tokio::test]
+async fn pausing_never_deletes_data_unasked() {
+    let mut cfg = Config::new(8 * MB);
+    cfg.rate = MB / 2;
+    cfg.etag = None; // ranges work, but a changed file could not be noticed
+    let s = Server::start(cfg, 0);
+    let d = dir("noresume");
+    let m = manager(&d);
+    let id = m.add(&s.url("f.bin"), None, None, Some(4)).unwrap().id;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+
+    let refused = m.pause(id, false).await;
+    assert!(
+        matches!(refused, Err(Error::CannotResume(i)) if i == id),
+        "{refused:?}"
+    );
+    let job = m.get(id).unwrap();
+    assert_eq!(job.status, JobStatus::Running);
+    assert!(job.downloaded > 0);
+
+    let paused = m.pause(id, true).await.unwrap();
+    assert_eq!((paused.status, paused.downloaded), (JobStatus::Paused, 0));
+}
+
+#[tokio::test]
+async fn one_download_can_use_32_connections() {
+    let mut cfg = Config::new(32 * MB);
+    cfg.rate = MB / 2;
+    let s = Server::start(cfg, 0);
+    let d = dir("c32");
+    let m = manager(&d);
+    let id = m.add(&s.url("f.bin"), None, None, Some(32)).unwrap().id;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    assert_eq!(m.get(id).unwrap().active_connections, 32);
+    m.remove(id, false).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_removed_download_leaves_no_link_behind() {
+    let s = Server::start(Config::new(MB), 0);
+    let d = dir("leftover");
+    let m = manager(&d);
+    let id = m.add(&s.url("f.bin?token=1"), None, None, None).unwrap().id;
+    wait_for(&m, id, JobStatus::Done).await;
+    m.remove(id, false).await.unwrap();
+    let left: i64 = database(&d)
+        .query_row("SELECT COUNT(*) FROM downloads", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(left, 0);
 }

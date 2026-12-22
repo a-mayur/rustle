@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -11,9 +11,12 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::{
-    DEFAULT_CONNECTIONS, Engine, Error, MAX_CONNECTIONS, Options, Progress, Range,
-    file_name_from_url, part_path,
+    DEFAULT_CONNECTIONS, Engine, Error, MAX_CONNECTIONS, Progress, Range, file_name_from_url,
+    part_path,
 };
+
+/// Pause between two tries while the server is busy or cannot be reached.
+const OUTAGE_RETRY: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 30_000 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -53,7 +56,7 @@ pub struct Job {
     /// Folder inside the downloads directory, `/`-separated; empty for the directory itself.
     pub folder: String,
     pub status: JobStatus,
-    /// Why the download failed, when `status` is `failed`.
+    /// Why the download failed, or why a running one waits for the server.
     pub error: Option<String>,
     pub connections: usize,
     pub total: Option<u64>,
@@ -92,6 +95,8 @@ struct Live {
     task: JoinHandle<()>,
     /// Asks the download to save its progress and stop.
     stop: oneshot::Sender<()>,
+    /// Why the server cannot be reached, while waiting for the next try.
+    waiting: Option<String>,
     progress: Option<Progress>,
     speed: u64,
     sample: Option<(Instant, u64)>,
@@ -99,19 +104,20 @@ struct Live {
 
 pub struct Manager {
     engine: Engine,
-    dir: PathBuf,
+    dir: RwLock<PathBuf>,
     live: Mutex<HashMap<i64, Live>>,
 }
 
 impl Manager {
     /// Downloads are saved in `downloads_dir`. Applies the stored speed limit.
     pub fn new(engine: Engine, downloads_dir: &Path) -> Result<Arc<Self>, Error> {
+        engine.store().delete_leftovers()?;
         if let Some(s) = engine.store().settings()? {
             engine.set_limit(s.speed_limit)?;
         }
         Ok(Arc::new(Manager {
             engine,
-            dir: std::path::absolute(downloads_dir)?,
+            dir: RwLock::new(std::path::absolute(downloads_dir)?),
             live: Mutex::new(HashMap::new()),
         }))
     }
@@ -121,8 +127,14 @@ impl Manager {
     }
 
     /// The directory every download is saved under.
-    pub fn downloads_dir(&self) -> &Path {
-        &self.dir
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.dir.read().unwrap().clone()
+    }
+
+    /// Save new downloads under `dir`. Existing downloads keep their place.
+    pub fn set_downloads_dir(&self, dir: &Path) -> Result<(), Error> {
+        *self.dir.write().unwrap() = std::path::absolute(dir)?;
+        Ok(())
     }
 
     pub fn settings(&self) -> Result<Settings, Error> {
@@ -185,7 +197,7 @@ impl Manager {
             })?,
         };
         validate_file_name(&name)?;
-        let folder = self.dir.join(folder);
+        let folder = self.downloads_dir().join(folder);
         let dest = folder.join(&name);
         let key = dest.to_string_lossy().into_owned();
         let store = self.engine.store();
@@ -211,32 +223,40 @@ impl Manager {
             .collect())
     }
 
-    /// Stop a running download. Data already written is kept for `resume`.
-    pub async fn pause(&self, id: i64) -> Result<Job, Error> {
+    /// Stop a running download. Data already written is kept for `resume`. When the server
+    /// does not allow that, the download goes on, unless `discard` allows to delete the data.
+    /// A download that finishes meanwhile is returned as done.
+    pub async fn pause(&self, id: i64, discard: bool) -> Result<Job, Error> {
         self.row(id)?;
-        let live = self.live.lock().unwrap().remove(&id);
-        let Some(live) = live else {
+        let job = {
+            let mut live = self.live.lock().unwrap();
+            let progress = live.get(&id).and_then(|l| l.progress.as_ref());
+            if !discard && progress.is_some_and(|p| !p.resumable && p.downloaded > 0) {
+                return Err(Error::CannotResume(id));
+            }
+            live.remove(&id)
+        };
+        let Some(job) = job else {
             return Err(Error::Invalid("download is not running".into()));
         };
-        let _ = live.stop.send(());
-        let _ = live.task.await;
-        self.engine
-            .store()
-            .set_job_status(id, JobStatus::Paused, None, None)?;
+        let _ = job.stop.send(());
+        let _ = job.task.await;
+        if self.row(id)?.0.status == JobStatus::Running {
+            self.engine
+                .store()
+                .set_job_status(id, JobStatus::Paused, None, None)?;
+        }
         self.get(id)
     }
 
     /// Continue a paused or failed download.
     pub fn resume(self: &Arc<Self>, id: i64) -> Result<Job, Error> {
         let (job, dest) = self.row(id)?;
-        if !matches!(job.status, JobStatus::Paused | JobStatus::Failed) {
+        if !self.engine.store().restart_job(id)? {
             return Err(Error::Invalid(
                 "only paused or failed downloads can be resumed".into(),
             ));
         }
-        self.engine
-            .store()
-            .set_job_status(id, JobStatus::Running, None, None)?;
         self.spawn(id, job.url, dest, job.connections);
         self.get(id)
     }
@@ -272,14 +292,15 @@ impl Manager {
 
     fn with_live(&self, mut job: Job, dest: &str) -> Job {
         job.folder = self.folder_of(Path::new(dest));
-        if let Some(l) = self.live.lock().unwrap().get(&job.id)
-            && let Some(p) = &l.progress
-        {
-            job.downloaded = p.downloaded;
-            job.total = p.total;
-            job.speed = l.speed;
-            job.active_connections = p.connections;
-            job.segments = p.segments.clone();
+        if let Some(l) = self.live.lock().unwrap().get(&job.id) {
+            job.error = l.waiting.clone();
+            if let Some(p) = &l.progress {
+                job.downloaded = p.downloaded;
+                job.total = p.total;
+                job.speed = l.speed;
+                job.active_connections = p.connections;
+                job.segments = p.segments.clone();
+            }
         }
         job
     }
@@ -289,7 +310,7 @@ impl Manager {
     fn folder_of(&self, dest: &Path) -> String {
         let parent = dest.parent().unwrap_or(dest);
         parent
-            .strip_prefix(&self.dir)
+            .strip_prefix(self.downloads_dir())
             .unwrap_or(parent)
             .to_string_lossy()
             .replace(std::path::MAIN_SEPARATOR, "/")
@@ -313,7 +334,52 @@ impl Manager {
             Some(_) => {}
             None => l.sample = Some((Instant::now(), p.downloaded)),
         }
+        l.waiting = None;
         l.progress = Some(p);
+    }
+
+    /// Show why the download makes no progress. Its saved state is shown meanwhile.
+    fn record_waiting(&self, id: i64, reason: String) {
+        if let Some(l) = self.live.lock().unwrap().get_mut(&id) {
+            l.waiting = Some(reason);
+            l.progress = None;
+            l.speed = 0;
+            l.sample = None;
+        }
+    }
+
+    /// Download until it is complete, fails or is stopped. A server that is busy or out of reach
+    /// is not a failure: it can come back, and the network can start later than this process.
+    async fn fetch(
+        &self,
+        id: i64,
+        url: &str,
+        dest: &Path,
+        connections: usize,
+        mut stopped: oneshot::Receiver<()>,
+    ) -> Result<u64, Error> {
+        if let Some(size) = self.engine.finished(dest)? {
+            return Ok(size);
+        }
+        loop {
+            // A dropped sender (remove) also stops the download.
+            let stop = async {
+                let _ = (&mut stopped).await;
+            };
+            let on_progress = |p| self.record(id, p);
+            match self
+                .engine
+                .download_until(url, dest, connections, on_progress, stop)
+                .await
+            {
+                Err(e) if e.is_outage() => self.record_waiting(id, e.to_string()),
+                result => return result,
+            }
+            tokio::select! {
+                () = tokio::time::sleep(OUTAGE_RETRY) => {}
+                _ = &mut stopped => return Err(Error::Cancelled),
+            }
+        }
     }
 
     fn spawn(self: &Arc<Self>, id: i64, url: String, dest: String, connections: usize) {
@@ -322,20 +388,12 @@ impl Manager {
         let me = self.clone();
         let (stop, stopped) = oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            let opts = Options {
-                connections,
-                limit: None,
-            };
             let result = me
-                .engine
-                .download_until(&url, Path::new(&dest), opts, |p| me.record(id, p), async {
-                    // A dropped sender (remove) also stops the download.
-                    let _ = stopped.await;
-                })
+                .fetch(id, &url, Path::new(&dest), connections, stopped)
                 .await;
             let mut live = me.live.lock().unwrap();
-            // Entry gone: pause or remove took over this job.
-            if live.remove(&id).is_none() {
+            // Entry gone: pause or remove took over this job. Only a complete file still counts.
+            if live.remove(&id).is_none() && result.is_err() {
                 return;
             }
             let saved = match &result {
@@ -360,6 +418,7 @@ impl Manager {
             Live {
                 task,
                 stop,
+                waiting: None,
                 progress: None,
                 speed: 0,
                 sample: None,
@@ -390,7 +449,8 @@ fn validate_file_name(name: &str) -> Result<(), Error> {
     let bad = name.is_empty()
         || name == "."
         || name == ".."
-        || name.len() > 255
+        // 255 bytes with `.part`.
+        || name.len() > 250
         || name.ends_with(".part")
         || name
             .chars()
@@ -406,6 +466,8 @@ fn validate_file_name(name: &str) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::EngineConfig;
+    use crate::test_server::{Config, Server, verify_file};
 
     #[test]
     fn file_names() {
@@ -415,6 +477,9 @@ mod tests {
         for bad in ["", ".", "..", "../x", "a/b", "a\\b", "x\n", "f.part"] {
             assert!(validate_file_name(bad).is_err(), "{bad:?}");
         }
+        // Disks allow 255 bytes, and the download needs 5 of them for `.part`.
+        assert!(validate_file_name(&"a".repeat(250)).is_ok());
+        assert!(validate_file_name(&"a".repeat(251)).is_err());
     }
 
     #[test]
@@ -425,5 +490,98 @@ mod tests {
         for bad in ["/etc", "../x", "a/../../b", "a//b", "a/", "a\\..\\b", "."] {
             assert!(validate_folder(bad).is_err(), "{bad:?}");
         }
+    }
+    fn manager(name: &str) -> (Arc<Manager>, PathBuf) {
+        let d = std::env::temp_dir().join(format!("rustle-unit-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let client = crate::http_client().no_proxy();
+        let engine = Engine::new(client, &d.join("state.db"), EngineConfig::default()).unwrap();
+        (Manager::new(engine, &d.join("dl")).unwrap(), d)
+    }
+
+    #[tokio::test]
+    async fn a_download_waits_for_the_network() {
+        // A free port: nothing answers on it until the server starts.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let (m, d) = manager("offline");
+        let url = format!("http://127.0.0.1:{port}/f.bin");
+        let id = m.add(&url, None, None, None).unwrap().id;
+        tokio::time::sleep(OUTAGE_RETRY * 2).await;
+        let job = m.get(id).unwrap();
+        assert_eq!(job.status, JobStatus::Running, "{:?}", job.error);
+        assert!(job.error.unwrap().contains("refused"));
+
+        // It can be paused while it waits.
+        assert_eq!(m.pause(id, false).await.unwrap().status, JobStatus::Paused);
+        m.resume(id).unwrap();
+
+        let _server = Server::start(Config::new(1 << 20), port);
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if m.get(id).unwrap().status == JobStatus::Done {
+                break;
+            }
+        }
+        let job = m.get(id).unwrap();
+        assert_eq!((job.status, job.error), (JobStatus::Done, None));
+        verify_file(&d.join("dl/f.bin"), 1 << 20);
+    }
+    #[tokio::test]
+    async fn a_download_waits_for_a_busy_server() {
+        let mut cfg = Config::new(1 << 20);
+        cfg.busy = true;
+        let s = Server::start(cfg, 0);
+        let (m, d) = manager("busy");
+        let id = m.add(&s.url("f.bin"), None, None, None).unwrap().id;
+        tokio::time::sleep(OUTAGE_RETRY).await;
+        let job = m.get(id).unwrap();
+        assert_eq!(job.status, JobStatus::Running, "{:?}", job.error);
+        assert!(job.error.unwrap().contains("503"));
+
+        s.set_busy(false);
+        tokio::time::sleep(OUTAGE_RETRY * 4).await;
+        assert_eq!(m.get(id).unwrap().status, JobStatus::Done);
+        verify_file(&d.join("dl/f.bin"), 1 << 20);
+    }
+
+    /// Trying again would download the same bytes for ever.
+    #[tokio::test]
+    async fn an_answer_that_always_breaks_off_is_a_failure() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/f.bin", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut sock in listener.incoming().flatten() {
+                let _ = sock.read(&mut [0; 1024]);
+                let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nshort");
+            }
+        });
+        let (m, _) = manager("cut");
+        let id = m.add(&url, None, None, None).unwrap().id;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(m.get(id).unwrap().status, JobStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn links_left_by_older_versions_are_removed() {
+        let (m, d) = manager("orphans");
+        let probe = crate::Probe {
+            total: None,
+            ranges: false,
+            etag: None,
+            last_modified: None,
+        };
+        m.engine
+            .store()
+            .create("http://x/?token=1", "/gone", &probe)
+            .unwrap();
+        drop(m);
+        let db = d.join("state.db");
+        let engine = Engine::new(crate::http_client(), &db, EngineConfig::default()).unwrap();
+        let m = Manager::new(engine, &d).unwrap();
+        assert!(m.engine.list().unwrap().is_empty());
     }
 }

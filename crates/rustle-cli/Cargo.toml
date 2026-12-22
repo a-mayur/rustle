@@ -12,5 +12,4 @@ path = "src/main.rs"
 
 [dependencies]
 rustle-core = { path = "../rustle-core" }
-reqwest.workspace = true
 tokio.workspace = true

@@ -15,22 +15,20 @@ use tokio::task::JoinSet;
 
 use crate::limit::RateLimiter;
 use crate::store::{Record, Store};
-use crate::{
-    DEFAULT_CONNECTIONS, DEFAULT_PER_HOST, Error, MAX_CONNECTIONS, Progress, Range, part_path,
-};
+use crate::{DEFAULT_PER_HOST, Error, MAX_CONNECTIONS, Progress, Range, part_path};
 
 /// Ranges smaller than twice this are never split.
 const MIN_SPLIT: u64 = 256 * 1024;
 /// Data is written and counted in batches of this size.
 const WRITE_BATCH: usize = 512 * 1024;
 const RETRIES: u32 = 5;
-const RETRY_BASE: Duration = Duration::from_millis(500);
+const RETRY_BASE: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 500 });
 const TICK: Duration = Duration::from_millis(250);
 /// Range state is saved every `SAVE_EVERY` ticks (1 s).
 const SAVE_EVERY: u32 = 4;
 
 /// What the server told us about the file.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Probe {
     pub total: Option<u64>,
     /// Server honours `Range` requests and reported the total size.
@@ -53,7 +51,7 @@ impl Probe {
 }
 
 /// Ask the server for byte 0 only, to learn size, range support and validators.
-pub async fn probe(client: &Client, url: &str) -> Result<Probe, Error> {
+pub(crate) async fn probe(client: &Client, url: &str) -> Result<Probe, Error> {
     let resp = client.get(url).header(RANGE, "bytes=0-0").send().await?;
     let h = resp.headers();
     let etag = header_str(h, ETAG);
@@ -99,7 +97,7 @@ fn parse_content_range(v: &str) -> Option<(u64, u64, Option<u64>)> {
 
 /// A byte range `[start, end)` of the file; bytes before `pos` are on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Segment {
+pub(crate) struct Segment {
     pub start: u64,
     pub end: u64,
     pub pos: u64,
@@ -140,7 +138,7 @@ fn initial_segments(total: u64, n: usize) -> Vec<Segment> {
 
 /// Give the second half of the largest claimed range to a new range, claimed by the caller.
 /// Returns the new range's index, or `None` when nothing is worth splitting.
-pub fn split_largest(segs: &mut Vec<Segment>) -> Option<usize> {
+fn split_largest(segs: &mut Vec<Segment>) -> Option<usize> {
     let i = (0..segs.len())
         .filter(|&i| segs[i].claimed && segs[i].remaining() >= 2 * MIN_SPLIT)
         .max_by_key(|&i| segs[i].remaining())?;
@@ -157,6 +155,59 @@ pub fn split_largest(segs: &mut Vec<Segment>) -> Option<usize> {
     Some(segs.len() - 1)
 }
 
+/// Give an empty file its final size, so that every connection can write at its own place.
+async fn set_size(file: &tokio::fs::File, total: u64) -> std::io::Result<()> {
+    // On Windows this takes the space on the disk, and fails when there is not enough.
+    file.set_len(total).await?;
+    #[cfg(windows)]
+    {
+        // But Windows also fills everything before a write with zeros, so the connection at the
+        // end would make it write most of the file twice. It does not do that in a sparse file.
+        file.set_len(0).await?;
+        make_sparse(file);
+        file.set_len(total).await?;
+    }
+    Ok(())
+}
+
+/// Memory cards and USB sticks often have no sparse files (FAT, exFAT). Downloads work there
+/// too, only slower, so an error is not reported.
+#[cfg(windows)]
+fn make_sparse(file: &tokio::fs::File) {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::{null, null_mut};
+    const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn DeviceIoControl(
+            device: *mut c_void,
+            code: u32,
+            input: *const c_void,
+            input_size: u32,
+            output: *mut c_void,
+            output_size: u32,
+            returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+    }
+    let mut returned = 0;
+    // SAFETY: the handle is open while `file` is borrowed. This code needs no input and gives no
+    // output, and `returned` outlives the call.
+    unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            FSCTL_SET_SPARSE,
+            null(),
+            0,
+            null_mut(),
+            0,
+            &mut returned,
+            null_mut(),
+        );
+    }
+}
+
 /// Global engine settings.
 #[derive(Debug, Clone, Copy)]
 pub struct EngineConfig {
@@ -170,24 +221,6 @@ impl Default for EngineConfig {
     fn default() -> Self {
         EngineConfig {
             per_host: DEFAULT_PER_HOST,
-            limit: None,
-        }
-    }
-}
-
-/// Per-download settings.
-#[derive(Debug, Clone, Copy)]
-pub struct Options {
-    /// Parallel connections, 1 to `MAX_CONNECTIONS`.
-    pub connections: usize,
-    /// Speed limit for this download, in bytes per second.
-    pub limit: Option<u64>,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Options {
-            connections: DEFAULT_CONNECTIONS,
             limit: None,
         }
     }
@@ -262,6 +295,16 @@ impl Engine {
         Ok(())
     }
 
+    /// Size of `dest` when an earlier run completed it, but stopped before saving that.
+    pub(crate) fn finished(&self, dest: &Path) -> Result<Option<u64>, Error> {
+        if !dest.exists() || part_path(dest).exists() {
+            return Ok(None);
+        }
+        let size = std::fs::metadata(dest)?.len();
+        let ours = self.store.has_download(&dest.to_string_lossy(), size)?;
+        Ok(ours.then_some(size))
+    }
+
     fn host_slots(&self, url: &str) -> Result<Arc<Semaphore>, Error> {
         let u =
             reqwest::Url::parse(url).map_err(|e| Error::Invalid(format!("invalid URL: {e}")))?;
@@ -278,15 +321,16 @@ impl Engine {
     }
 
     /// Download `url` to `dest`, resuming a previous attempt if one is stored.
+    /// Uses up to `connections` parallel connections, 1 to `MAX_CONNECTIONS`.
     /// Returns the file size. `on_progress` runs about 4 times per second.
     pub async fn download(
         &self,
         url: &str,
         dest: &Path,
-        opts: Options,
+        connections: usize,
         on_progress: impl FnMut(Progress),
     ) -> Result<u64, Error> {
-        self.download_until(url, dest, opts, on_progress, std::future::pending())
+        self.download_until(url, dest, connections, on_progress, std::future::pending())
             .await
     }
 
@@ -296,17 +340,14 @@ impl Engine {
         &self,
         url: &str,
         dest: &Path,
-        opts: Options,
+        connections: usize,
         mut on_progress: impl FnMut(Progress),
         stop: impl std::future::Future<Output = ()>,
     ) -> Result<u64, Error> {
-        if !(1..=MAX_CONNECTIONS).contains(&opts.connections) {
+        if !(1..=MAX_CONNECTIONS).contains(&connections) {
             return Err(Error::Invalid(format!(
                 "connections must be between 1 and {MAX_CONNECTIONS}"
             )));
-        }
-        if opts.limit == Some(0) {
-            return Err(Error::Invalid("speed limit must be above 0".into()));
         }
         let dest = std::path::absolute(dest)?;
         if dest.exists() {
@@ -315,7 +356,11 @@ impl Engine {
         let key = dest.to_string_lossy().into_owned();
         let part = part_path(&dest);
         let host = self.host_slots(url)?;
-        let probe = probe(&self.client, url).await?;
+        tokio::pin!(stop);
+        let probe = tokio::select! {
+            () = &mut stop => return Err(Error::Cancelled),
+            probe = probe(&self.client, url) => probe?,
+        };
 
         let saved = self.store.load_active(&key)?;
         let (id, segments) = match saved {
@@ -327,32 +372,26 @@ impl Engine {
                 (s.id, s.segments)
             }
             // Our own partial file that cannot be resumed: start over.
-            Some(_) => {
-                self.start(url, &key, &part, &probe, opts.connections)
-                    .await?
-            }
+            Some(_) => self.start(url, &key, &part, &probe, connections).await?,
             None if part.exists() => return Err(Error::UnknownPart(part)),
-            None => {
-                self.start(url, &key, &part, &probe, opts.connections)
-                    .await?
-            }
+            None => self.start(url, &key, &part, &probe, connections).await?,
         };
 
+        let workers = if probe.ranges {
+            connections.min(self.per_host)
+        } else {
+            1
+        };
         let job = Arc::new(Job {
             client: self.client.clone(),
             url: url.to_string(),
             part: part.clone(),
             probe,
             segs: Mutex::new(segments),
-            limit_each: RateLimiter::new(opts.limit),
-            limit_all: self.limit.clone(),
+            limit: self.limit.clone(),
+            workers: AtomicUsize::new(workers),
             active: AtomicUsize::new(0),
         });
-        let workers = if job.probe.ranges {
-            opts.connections.min(self.per_host)
-        } else {
-            1
-        };
         let mut set = JoinSet::new();
         for _ in 0..workers {
             set.spawn(worker(job.clone(), host.clone()));
@@ -361,7 +400,6 @@ impl Engine {
         let resumable = job.probe.resumable();
         let mut tick = tokio::time::interval(TICK);
         let mut ticks = 0u32;
-        tokio::pin!(stop);
         let result = loop {
             tokio::select! {
                 () = &mut stop => break Err(Error::Cancelled),
@@ -374,7 +412,7 @@ impl Engine {
                 _ = tick.tick() => {
                     on_progress(job.progress());
                     ticks += 1;
-                    if resumable && ticks % SAVE_EVERY == 0
+                    if resumable && ticks.is_multiple_of(SAVE_EVERY)
                         && let Err(e) = self.checkpoint(id, &job).await {
                         break Err(e);
                     }
@@ -421,7 +459,7 @@ impl Engine {
         let file = tokio::fs::File::create(part).await?;
         let segments = match (probe.ranges, probe.total) {
             (true, Some(total)) => {
-                file.set_len(total).await?;
+                set_size(&file, total).await?;
                 initial_segments(total, connections)
             }
             (_, total) => vec![Segment::new(0, total.unwrap_or(u64::MAX))],
@@ -468,8 +506,10 @@ struct Job {
     part: PathBuf,
     probe: Probe,
     segs: Mutex<Vec<Segment>>,
-    limit_each: RateLimiter,
-    limit_all: Arc<RateLimiter>,
+    limit: Arc<RateLimiter>,
+    /// Connections that have not ended. Changed only while `segs` is locked.
+    workers: AtomicUsize,
+    /// Connections transferring data right now.
     active: AtomicUsize,
 }
 
@@ -490,22 +530,39 @@ impl Job {
             downloaded: segments.iter().map(|r| r.pos - r.start).sum(),
             segments,
             total: self.probe.total,
+            resumable: self.probe.resumable(),
             connections: self.active.load(Ordering::Relaxed),
         }
     }
 
     /// Claim an unstarted range, or split the largest running one.
+    /// `None` when there is nothing left for this connection, which then ends.
     fn claim(&self) -> Option<usize> {
         let mut segs = self.segs.lock().unwrap();
         if let Some(i) = segs.iter().position(|s| !s.claimed && s.remaining() > 0) {
             segs[i].claimed = true;
             return Some(i);
         }
-        if self.probe.ranges {
+        let split = if self.probe.ranges {
             split_largest(&mut segs)
         } else {
             None
+        };
+        if split.is_none() {
+            self.workers.fetch_sub(1, Ordering::Relaxed);
         }
+        split
+    }
+
+    /// Leave range `i` to the other connections. False when this is the last one.
+    fn hand_back(&self, i: usize) -> bool {
+        let mut segs = self.segs.lock().unwrap();
+        if self.workers.load(Ordering::Relaxed) == 1 {
+            return false;
+        }
+        self.workers.fetch_sub(1, Ordering::Relaxed);
+        segs[i].claimed = false;
+        true
     }
 
     fn verify_complete(&self) -> Result<(), Error> {
@@ -518,11 +575,6 @@ impl Job {
             }
             _ => Ok(()),
         }
-    }
-
-    async fn limit(&self, n: usize) {
-        self.limit_each.take(n).await;
-        self.limit_all.take(n).await;
     }
 
     /// Fetch range `i` to completion, retrying transient failures with exponential backoff.
@@ -545,10 +597,13 @@ impl Job {
     }
 
     async fn fetch_once(&self, i: usize, file: &mut tokio::fs::File) -> Result<(), Error> {
+        if !self.probe.ranges {
+            // Without range support a retry starts from the beginning.
+            file.set_len(0).await?;
+        }
         let (mut pos, end) = {
             let mut segs = self.segs.lock().unwrap();
             if !self.probe.ranges {
-                // Without range support a retry starts from the beginning.
                 segs[i].pos = segs[i].start;
             }
             (segs[i].pos, segs[i].end)
@@ -571,7 +626,7 @@ impl Job {
             let chunk = resp.chunk().await?;
             let end = self.segs.lock().unwrap()[i].end;
             if let Some(c) = &chunk {
-                self.limit(c.len()).await;
+                self.limit.take(c.len()).await;
                 let take = (c.len() as u64).min(end.saturating_sub(pos + buf.len() as u64));
                 buf.extend_from_slice(&c[..take as usize]);
             }
@@ -669,7 +724,14 @@ async fn worker(job: Arc<Job>, host: Arc<Semaphore>) -> Result<(), Error> {
         .open(&job.part)
         .await?;
     while let Some(i) = job.claim() {
-        job.fetch_segment(i, &mut file).await?;
+        if let Err(e) = job.fetch_segment(i, &mut file).await {
+            // Some servers allow only a few connections. The others go on without this one.
+            // shortcut: it is not started again, do that when files stay slow after a busy time.
+            if retryable(&e) && job.hand_back(i) {
+                return Ok(());
+            }
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -677,6 +739,7 @@ async fn worker(job: Arc<Job>, host: Arc<Semaphore>) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_server::{Config, Server, verify_file};
 
     #[test]
     fn content_range_parsing() {
@@ -739,5 +802,75 @@ mod tests {
             claimed: true,
         }];
         assert_eq!(split_largest(&mut segs), None);
+    }
+    fn engine(name: &str) -> (Engine, PathBuf) {
+        let d = std::env::temp_dir().join(format!("rustle-engine-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let client = crate::http_client().no_proxy();
+        let e = Engine::new(client, &d.join("state.db"), EngineConfig::default()).unwrap();
+        (e, d.join("f.bin"))
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_does_not_fill_the_file_with_zeros() {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
+        let (_, dest) = engine("sparse");
+        let file = tokio::fs::File::create(&dest).await.unwrap();
+        set_size(&file, 1 << 20).await.unwrap();
+        let meta = std::fs::metadata(&dest).unwrap();
+        assert_eq!(meta.len(), 1 << 20);
+        assert_ne!(meta.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE, 0);
+    }
+
+    #[tokio::test]
+    async fn a_busy_server_gets_fewer_connections() {
+        const SIZE: u64 = 8 << 20;
+        let mut cfg = Config::new(SIZE);
+        // 2 connections need about 1 s, and the others give up after 0.3 s.
+        cfg.rate = SIZE / 2;
+        cfg.max_bodies = Some(2);
+        let s = Server::start(cfg, 0);
+        let (e, dest) = engine("busy");
+        e.download(&s.url("f.bin"), &dest, 8, |_| {}).await.unwrap();
+        verify_file(&dest, SIZE);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_is_always_busy_is_an_error() {
+        let mut cfg = Config::new(8 << 20);
+        cfg.max_bodies = Some(0);
+        let s = Server::start(cfg, 0);
+        let (e, dest) = engine("full");
+        let r = e.download(&s.url("f.bin"), &dest, 8, |_| {}).await;
+        assert!(matches!(r, Err(Error::Status(s)) if s == 503), "{r:?}");
+    }
+
+    /// Without a size, only the end of the answer tells where the file ends.
+    #[tokio::test]
+    async fn a_retry_from_the_start_leaves_no_old_data() {
+        use std::io::{BufRead, BufReader, Write};
+        const HEAD: &str =
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/export", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            // The link check, a long answer that breaks off, and a shorter complete one.
+            let answers = [("x", 1, true), ("A", 2 << 20, false), ("B", 1 << 20, true)];
+            for (byte, size, complete) in answers {
+                let (mut sock, _) = listener.accept().unwrap();
+                let request = BufReader::new(sock.try_clone().unwrap());
+                request.lines().find(|l| l.as_ref().unwrap().is_empty());
+                let end = if complete { "\r\n0\r\n\r\n" } else { "" };
+                let body = byte.repeat(size);
+                let _ = write!(sock, "{HEAD}{size:x}\r\n{body}{end}");
+            }
+        });
+        let (e, dest) = engine("export");
+        e.download(&url, &dest, 8, |_| {}).await.unwrap();
+        let file = std::fs::read_to_string(&dest).unwrap();
+        assert_eq!(file.len(), 1 << 20);
+        assert!(!file.contains('A'));
     }
 }

@@ -51,6 +51,10 @@ pub struct Config {
     pub rate: u64,
     /// Drop the first response with a body longer than this after sending this many bytes.
     pub fail_after: Option<u64>,
+    /// Answer 503 to more bodies than this at the same time. Single bytes are not counted.
+    pub max_bodies: Option<usize>,
+    /// Answer 503 to everything.
+    pub busy: bool,
 }
 
 impl Config {
@@ -61,6 +65,8 @@ impl Config {
             etag: Some("\"v1\"".into()),
             rate: 0,
             fail_after: None,
+            max_bodies: None,
+            busy: false,
         }
     }
 }
@@ -109,6 +115,10 @@ impl Server {
 
     pub fn set_rate(&self, rate: u64) {
         self.state.cfg.lock().unwrap().rate = rate;
+    }
+
+    pub fn set_busy(&self, busy: bool) {
+        self.state.cfg.lock().unwrap().busy = busy;
     }
 
     /// Highest number of bodies sent at the same time.
@@ -173,9 +183,13 @@ fn handle(mut sock: TcpStream, st: &State) -> std::io::Result<()> {
             (0, cfg.size, head)
         }
     };
-    sock.write_all(head.as_bytes())?;
-
     let now = st.current.fetch_add(1, Ordering::SeqCst) + 1;
+    if cfg.busy || end - start > 1 && cfg.max_bodies.is_some_and(|max| now > max) {
+        st.current.fetch_sub(1, Ordering::SeqCst);
+        return sock.write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    }
     st.peak.fetch_max(now, Ordering::SeqCst);
     let fail_at = cfg.fail_after.filter(|&f| {
         end - start > f
@@ -184,7 +198,9 @@ fn handle(mut sock: TcpStream, st: &State) -> std::io::Result<()> {
                 .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
     });
-    let result = send_body(&mut sock, start, end, cfg.rate, fail_at);
+    let result = sock
+        .write_all(head.as_bytes())
+        .and_then(|()| send_body(&mut sock, start, end, cfg.rate, fail_at));
     st.current.fetch_sub(1, Ordering::SeqCst);
     result
 }

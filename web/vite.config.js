@@ -11,5 +11,6 @@ export default defineConfig({
       output: { entryFileNames: 'app.js', assetFileNames: 'app[extname]' },
     },
   },
-  server: { proxy: { '/api': { target: 'http://127.0.0.1:8760', ws: true } } },
+  // The logo is in packaging/, outside this folder.
+  server: { fs: { allow: ['..'] }, proxy: { '/api': { target: 'http://127.0.0.1:8760', ws: true } } },
 });

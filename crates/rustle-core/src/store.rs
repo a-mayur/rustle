@@ -65,6 +65,7 @@ impl Store {
                  end INTEGER NOT NULL,
                  pos INTEGER NOT NULL
              );
+             CREATE INDEX IF NOT EXISTS segments_download ON segments(download_id);
              CREATE TABLE IF NOT EXISTS jobs (
                  id INTEGER PRIMARY KEY,
                  url TEXT NOT NULL,
@@ -128,6 +129,15 @@ impl Store {
         }))
     }
 
+    /// Whether a file of `size` bytes at `dest` can come from a download stored here.
+    pub fn has_download(&self, dest: &str, size: u64) -> rusqlite::Result<bool> {
+        self.0.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM downloads WHERE dest = ?1 AND COALESCE(total, ?2) = ?2)",
+            params![dest, size as i64],
+            |r| r.get(0),
+        )
+    }
+
     /// Replace any row for `dest` with a new active download. Returns its id.
     pub fn create(&self, url: &str, dest: &str, p: &Probe) -> rusqlite::Result<i64> {
         let c = self.0.lock().unwrap();
@@ -147,8 +157,21 @@ impl Store {
         Ok(c.last_insert_rowid())
     }
 
+    /// Runs every second, so it does not wait for the disk. A power cut can cost the last
+    /// positions, and the download then continues from older ones. All other changes do wait.
     pub fn save_segments(&self, id: i64, segs: &[(u64, u64, u64)]) -> rusqlite::Result<()> {
         let mut c = self.0.lock().unwrap();
+        c.pragma_update(None, "synchronous", "NORMAL")?;
+        let result = Self::replace_segments(&mut c, id, segs);
+        c.pragma_update(None, "synchronous", "FULL")?;
+        result
+    }
+
+    fn replace_segments(
+        c: &mut Connection,
+        id: i64,
+        segs: &[(u64, u64, u64)],
+    ) -> rusqlite::Result<()> {
         let tx = c.transaction()?;
         tx.execute("DELETE FROM segments WHERE download_id = ?1", [id])?;
         {
@@ -262,9 +285,35 @@ impl Store {
         Ok(())
     }
 
+    /// Mark a paused or failed job as running. Returns false for any other job, so of two
+    /// calls at the same time only one starts the download.
+    pub fn restart_job(&self, id: i64) -> rusqlite::Result<bool> {
+        let changed = self.0.lock().unwrap().execute(
+            "UPDATE jobs SET status = 'running', error = NULL
+             WHERE id = ?1 AND status IN ('paused', 'failed')",
+            [id],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Delete a job and what is stored for its file.
     pub fn delete_job(&self, id: i64) -> rusqlite::Result<()> {
-        let c = self.0.lock().unwrap();
-        c.execute("DELETE FROM jobs WHERE id = ?1", [id])?;
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute(
+            "DELETE FROM downloads WHERE dest = (SELECT dest FROM jobs WHERE id = ?1)",
+            [id],
+        )?;
+        tx.execute("DELETE FROM jobs WHERE id = ?1", [id])?;
+        tx.commit()
+    }
+
+    /// Versions before 0.0.4 kept the link of a deleted download. Remove those.
+    pub fn delete_leftovers(&self) -> rusqlite::Result<()> {
+        self.0.lock().unwrap().execute(
+            "DELETE FROM downloads WHERE dest NOT IN (SELECT dest FROM jobs)",
+            [],
+        )?;
         Ok(())
     }
 
@@ -339,5 +388,50 @@ impl Store {
             ))
         })?
         .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> Store {
+        Store::open(Path::new(":memory:")).unwrap()
+    }
+
+    #[test]
+    fn ranges_are_found_without_reading_all_of_them() {
+        let s = store();
+        let plan: String =
+            s.0.lock()
+                .unwrap()
+                .query_row(
+                    "EXPLAIN QUERY PLAN SELECT pos FROM segments WHERE download_id = 1",
+                    [],
+                    |r| r.get(3),
+                )
+                .unwrap();
+        assert!(plan.contains("USING INDEX"), "{plan}");
+    }
+
+    #[test]
+    fn only_positions_skip_the_wait_for_the_disk() {
+        const FULL: i64 = 2;
+        let s = store();
+        // No download has this id, so saving fails. The setting must come back all the same.
+        assert!(s.save_segments(1, &[(0, 1, 0)]).is_err());
+        let c = s.0.lock().unwrap();
+        let mode: i64 = c.query_row("PRAGMA synchronous", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode, FULL);
+    }
+
+    #[test]
+    fn a_job_is_restarted_once() {
+        let s = store();
+        let id = s.insert_job("u", "f", "/f", 8).unwrap();
+        assert!(!s.restart_job(id).unwrap(), "it is running already");
+        s.set_job_status(id, JobStatus::Paused, None, None).unwrap();
+        assert!(s.restart_job(id).unwrap());
+        assert!(!s.restart_job(id).unwrap(), "restarted twice");
     }
 }

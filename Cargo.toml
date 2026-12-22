@@ -1,12 +1,15 @@
 [workspace]
 resolver = "3"
-members = ["crates/rustle-core", "crates/rustle-cli", "crates/rustle-api", "crates/rustle-server"]
+members = ["crates/*"]
+# The desktop app needs GUI libraries and a newer Rust, so it is built only on request:
+# `cargo build -p rustle-desktop`.
+default-members = ["crates/rustle-core", "crates/rustle-cli", "crates/rustle-api", "crates/rustle-server"]
 
 [workspace.package]
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 license = "GPL-3.0-only"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [workspace.dependencies]
 reqwest = "0.13"

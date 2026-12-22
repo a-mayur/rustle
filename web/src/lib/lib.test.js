@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { duration, eta, fileType, isHttpUrl, nameFromUrl, percent, size } from './format.js';
+import { duration, eta, fileType, info, isHttpUrl, linkNote, nameFromUrl, percent, size } from './format.js';
 import { SegmentTracker } from './tracker.js';
 
 test('formats', () => {
@@ -15,10 +15,30 @@ test('formats', () => {
   assert.equal(percent({ status: 'running', total: null, downloaded: 50 }), null);
 });
 
+test('a download says what it waits for', () => {
+  const job = { status: 'running', total: 100, downloaded: 50, speed: 10, active_connections: 1, error: null };
+  assert.equal(info(job), '50 B of 100 B · 10 B/s · 5 s left');
+  assert.equal(info({ ...job, speed: 0 }), '50 B of 100 B · 0 B/s');
+  assert.equal(info({ ...job, speed: 0, active_connections: 0 }), '50 B of 100 B · Waiting for a connection');
+  assert.equal(info({ ...job, speed: 0, error: 'refused' }), '50 B of 100 B · Waiting for the server');
+  assert.equal(info({ ...job, status: 'paused' }), 'Paused · 50 B of 100 B');
+  assert.equal(info({ ...job, status: 'failed', error: 'HTTP 404' }), 'Failed · HTTP 404');
+  assert.equal(info({ ...job, status: 'done' }), '100 B');
+});
+
+test('the link check promises only what the server can do', () => {
+  assert.equal(linkNote({ ranges: true, resumable: true }), 'Parallel connections and resume work');
+  assert.equal(linkNote({ ranges: true, resumable: false }), 'Parallel connections, cannot resume');
+  assert.equal(linkNote({ ranges: false, resumable: false }), 'One connection, cannot resume');
+});
+
 test('url helpers', () => {
   assert.equal(nameFromUrl('https://x.org/a/my%20file.iso?x=1'), 'my file.iso');
-  assert.equal(nameFromUrl('https://x.org/%E0%A4%A'), '%E0%A4%A');
-  assert.equal(nameFromUrl('nope'), '');
+  // The same cases as file_name_from_url in rustle-core: the server decides the name.
+  assert.equal(nameFromUrl('https://x.org/a/file.iso/'), 'file.iso');
+  for (const bad of ['https://x.org/', 'https://x.org/%2e%2e%2fx', 'https://x.org/a%5Cb', 'https://x.org/%E0%A4%A', 'nope']) {
+    assert.equal(nameFromUrl(bad), '', bad);
+  }
   assert.ok(isHttpUrl('http://x/f') && !isHttpUrl('ftp://x/f') && !isHttpUrl('x'));
   assert.equal(fileType('a.tar.gz'), 'GZ');
   assert.equal(fileType('README'), 'FILE');

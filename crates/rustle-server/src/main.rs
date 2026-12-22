@@ -2,6 +2,7 @@
 
 mod web;
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -122,13 +123,6 @@ fn check_writable(dir: &Path, what: &str) -> Result<(), String> {
         })
 }
 
-fn http_client() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .user_agent(concat!("rustle/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(30))
-}
-
 fn open_auth(cfg: &Config) -> Result<Auth, String> {
     Auth::open(&cfg.config_dir.join("rustle.db"))
         .map_err(|e| format!("cannot open state database: {e}"))
@@ -160,7 +154,7 @@ async fn serve(cfg: Config) -> Result<(), String> {
     let auth = open_auth(&cfg)?;
     init_password(&auth)?;
     let engine = Engine::new(
-        http_client(),
+        rustle_core::http_client(),
         &cfg.config_dir.join("rustle.db"),
         EngineConfig::default(),
     )
@@ -216,8 +210,19 @@ fn passwd(cfg: &Config) -> Result<(), String> {
     Ok(())
 }
 
+/// The server's address as seen from this machine.
+fn health_url(cfg: &Config) -> String {
+    let host = match cfg.bind.parse::<IpAddr>() {
+        // "All interfaces" is not an address to connect to.
+        Ok(ip) if ip.is_unspecified() => "127.0.0.1".to_string(),
+        Ok(IpAddr::V6(ip)) => format!("[{ip}]"),
+        _ => cfg.bind.clone(),
+    };
+    format!("http://{host}:{}/api/health", cfg.port)
+}
+
 async fn healthcheck(cfg: &Config) -> Result<(), String> {
-    let url = format!("http://127.0.0.1:{}/api/health", cfg.port);
+    let url = health_url(cfg);
     let resp = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
@@ -266,6 +271,30 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("rustle-server: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_check_asks_where_the_server_listens() {
+        for (bind, host) in [
+            ("0.0.0.0", "127.0.0.1"),
+            ("::", "127.0.0.1"),
+            ("192.168.1.5", "192.168.1.5"),
+            ("::1", "[::1]"),
+            ("tower.local", "tower.local"),
+        ] {
+            let cfg = Config {
+                config_dir: "/config".into(),
+                downloads_dir: "/downloads".into(),
+                port: 8760,
+                bind: bind.into(),
+            };
+            assert_eq!(health_url(&cfg), format!("http://{host}:8760/api/health"));
         }
     }
 }

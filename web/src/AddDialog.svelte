@@ -1,7 +1,7 @@
 <script>
   import Modal from './Modal.svelte';
   import { api } from './lib/api.js';
-  import { isHttpUrl, nameFromUrl, size } from './lib/format.js';
+  import { isHttpUrl, linkNote, nameFromUrl, size } from './lib/format.js';
 
   let { settings, onclose, onadded } = $props();
   // The dialog is created each time it opens, so the defaults are read once on purpose.
@@ -71,7 +71,7 @@
         <span class="field-error">{check.error}</span>
       {:else if check?.probe}
         <b>{check.probe.total == null ? 'Unknown size' : size(check.probe.total)}</b>
-        <span>{check.probe.ranges ? 'Parallel connections and resume work' : 'One connection, cannot resume'}</span>
+        <span>{linkNote(check.probe)}</span>
       {:else}
         <span class="muted">Paste a link to see its size.</span>
       {/if}

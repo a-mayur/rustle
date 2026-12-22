@@ -11,12 +11,15 @@ mod engine;
 mod limit;
 mod manager;
 mod store;
+#[cfg(test)]
+#[path = "../tests/common/server.rs"]
+mod test_server;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-pub use engine::{Engine, EngineConfig, Options, Probe, Segment, probe, split_largest};
-pub use limit::RateLimiter;
+pub use engine::{Engine, EngineConfig, Probe};
 pub use manager::{Job, JobStatus, Manager, Settings};
 pub use store::{Record, Status};
 
@@ -25,7 +28,7 @@ pub const DEFAULT_CONNECTIONS: usize = 8;
 /// Maximum parallel connections per download.
 pub const MAX_CONNECTIONS: usize = 32;
 /// Default maximum connections to one host across all downloads.
-pub const DEFAULT_PER_HOST: usize = 16;
+pub const DEFAULT_PER_HOST: usize = 32;
 
 #[derive(Debug)]
 pub enum Error {
@@ -49,6 +52,8 @@ pub enum Error {
     Invalid(String),
     /// No download with this id.
     NotFound(i64),
+    /// Pausing this download would delete what is already downloaded.
+    CannotResume(i64),
     /// Stopped on request (pause). Progress was saved.
     Cancelled,
     Http(reqwest::Error),
@@ -76,8 +81,19 @@ impl fmt::Display for Error {
             }
             Error::Invalid(m) => write!(f, "{m}"),
             Error::NotFound(id) => write!(f, "no download with id {id}"),
+            Error::CannotResume(_) => write!(
+                f,
+                "this download cannot be resumed; pausing it deletes what is already downloaded"
+            ),
             Error::Cancelled => write!(f, "download stopped"),
-            Error::Http(e) => write!(f, "HTTP error: {e}"),
+            Error::Http(e) => {
+                // The outer error only says "error sending request". The innermost names the cause.
+                let mut cause: &dyn std::error::Error = e;
+                while let Some(inner) = cause.source() {
+                    cause = inner;
+                }
+                write!(f, "HTTP error: {cause}")
+            }
             Error::Io(e) => write!(f, "I/O error: {e}"),
             Error::Db(e) => write!(f, "state database error: {e}"),
         }
@@ -86,9 +102,24 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    /// The server cannot be reached or is busy, so waiting can help. An answer that breaks off
+    /// does not count: the same data could be downloaded again for ever.
+    pub(crate) fn is_outage(&self) -> bool {
+        match self {
+            Error::Http(e) => {
+                !e.is_builder() && !e.is_redirect() && (!e.is_decode() || e.is_timeout())
+            }
+            Error::Status(s) => matches!(s.as_u16(), 408 | 429 | 503),
+            _ => false,
+        }
+    }
+}
+
 impl From<reqwest::Error> for Error {
     fn from(e: reqwest::Error) -> Self {
-        Error::Http(e)
+        // Links can hold access tokens, and errors are shown, stored and logged.
+        Error::Http(e.without_url())
     }
 }
 
@@ -118,18 +149,62 @@ pub struct Progress {
     pub downloaded: u64,
     /// `None` when the server sent no `Content-Length`.
     pub total: Option<u64>,
+    /// The download can continue after a pause or restart instead of starting over.
+    pub resumable: bool,
     /// Connections currently transferring data.
     pub connections: usize,
     /// Ranges of the file, in order.
     pub segments: Vec<Range>,
 }
 
-/// File name taken from the last non-empty URL path segment.
+/// File name taken from the last non-empty URL path segment, percent-decoded.
 /// Returns `None` when the URL is invalid or has no usable segment.
 pub fn file_name_from_url(url: &str) -> Option<String> {
     let url = reqwest::Url::parse(url).ok()?;
     let name = url.path_segments()?.rev().find(|s| !s.is_empty())?;
-    (name != "." && name != "..").then(|| name.to_string())
+    let name = percent_encoding::percent_decode_str(name)
+        .decode_utf8()
+        .ok()?;
+    // Decoding can produce separators (`%2F`), which must not reach a path.
+    let plain = name != "." && name != ".." && !name.contains(['/', '\\']);
+    plain.then(|| name.into_owned())
+}
+
+/// Directory for Rustle's state on this machine: `rustle` in the user's data directory.
+pub fn data_dir() -> Option<PathBuf> {
+    let env = |k| std::env::var_os(k).map(PathBuf::from);
+    let base = if cfg!(windows) {
+        env("LOCALAPPDATA")
+    } else if cfg!(target_os = "macos") {
+        env("HOME").map(|h| h.join("Library/Application Support"))
+    } else {
+        env("XDG_DATA_HOME").or_else(|| env("HOME").map(|h| h.join(".local/share")))
+    };
+    base.map(|b| b.join("rustle"))
+}
+
+/// HTTP client settings shared by every Rustle program.
+pub fn http_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(concat!("rustle/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
+}
+
+/// Bytes as a short decimal size: 1 KB = 1000 bytes.
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = bytes as f64;
+    let mut i = 0;
+    while v >= 1000.0 && i < UNITS.len() - 1 {
+        v /= 1000.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[i])
+    }
 }
 
 /// Path of the temporary file used while downloading to `dest`.
@@ -157,8 +232,35 @@ mod tests {
             file_name_from_url("https://x.org/f.zip?token=1").as_deref(),
             Some("f.zip")
         );
-        assert_eq!(file_name_from_url("https://x.org/"), None);
+        assert_eq!(
+            file_name_from_url("https://x.org/my%20file.iso").as_deref(),
+            Some("my file.iso")
+        );
+        for bad in [
+            "https://x.org/",
+            "https://x.org/%2e%2e%2fx",
+            "https://x.org/a%5Cb",
+        ] {
+            assert_eq!(file_name_from_url(bad), None, "{bad}");
+        }
         assert_eq!(file_name_from_url("not a url"), None);
+    }
+
+    #[tokio::test]
+    async fn network_errors_name_the_cause_and_hide_the_link() {
+        let client = http_client().no_proxy().build().unwrap();
+        let e = engine::probe(&client, "http://127.0.0.1:1/f?token=secret")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("refused"), "{e}");
+        assert!(!e.contains("secret"), "{e}");
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(format_size(999), "999 B");
+        assert_eq!(format_size(1_500_000), "1.5 MB");
     }
 
     #[test]

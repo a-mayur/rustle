@@ -145,6 +145,7 @@ async fn download_lifecycle() {
         .unwrap();
     assert_eq!(probe["total"], 4 * MB);
     assert_eq!(probe["ranges"], true);
+    assert_eq!(probe["resumable"], true);
 
     let r = api
         .post(
@@ -346,6 +347,96 @@ async fn password_change_signs_out_other_sessions() {
 }
 
 #[tokio::test]
+async fn the_password_can_be_changed_while_sign_in_is_blocked() {
+    let api = start("blocked").await;
+    let cookie = api.login().await;
+    for _ in 0..10 {
+        api.post("/api/login", "", json!({ "password": "bad" }))
+            .await;
+    }
+    let blocked = api
+        .post("/api/login", "", json!({ "password": PASSWORD }))
+        .await;
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let changed = api
+        .post(
+            "/api/password",
+            &cookie,
+            json!({ "current": PASSWORD, "new": "battery staple" }),
+        )
+        .await;
+    assert_eq!(changed.status(), StatusCode::NO_CONTENT);
+    let fresh = changed.headers()["set-cookie"].to_str().unwrap();
+    let list = api.get("/api/downloads", fresh.split(';').next().unwrap());
+    assert_eq!(list.await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn pause_asks_before_it_deletes_data() {
+    let mut cfg = server::Config::new(8 * MB);
+    cfg.rate = MB / 2;
+    cfg.etag = None;
+    let src = server::Server::start(cfg, 0);
+    let api = start("noresume").await;
+    let cookie = api.login().await;
+    let url = json!({ "url": src.url("f.bin"), "connections": 4 });
+    let probe = api.post("/api/probe", &cookie, url.clone()).await;
+    let probe: Value = probe.json().await.unwrap();
+    assert_eq!(
+        (&probe["ranges"], &probe["resumable"]),
+        (&json!(true), &json!(false))
+    );
+
+    api.post("/api/downloads", &cookie, url).await;
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let refused = api.post("/api/downloads/1/pause", &cookie, json!({})).await;
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let paused = api
+        .post("/api/downloads/1/pause?discard=true", &cookie, json!({}))
+        .await;
+    assert_eq!(paused.status(), StatusCode::OK);
+}
+
+/// A closed browser tab drops its request, which must not leave the work half done.
+#[tokio::test]
+async fn a_pause_is_finished_when_the_browser_goes_away() {
+    let mut cfg = server::Config::new(64 * MB);
+    cfg.rate = MB;
+    let src = server::Server::start(cfg, 0);
+    let api = start("gone").await;
+    let cookie = api.login().await;
+    api.post(
+        "/api/downloads",
+        &cookie,
+        json!({ "url": src.url("f.bin") }),
+    )
+    .await;
+    for i in 0..60 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let pause = api.post("/api/downloads/1/pause", &cookie, json!({}));
+        let _ = tokio::time::timeout(Duration::from_micros(300 + 100 * i), pause).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let job = api.get("/api/downloads/1", &cookie).await;
+        let job: Value = job.json().await.unwrap();
+        // Either the pause never arrived, or it is complete.
+        let action = if job["status"] == "running" {
+            "pause"
+        } else {
+            "resume"
+        };
+        let r = api
+            .post(&format!("/api/downloads/1/{action}"), &cookie, json!({}))
+            .await;
+        assert_eq!(r.status(), StatusCode::OK, "try {i}: {action} of {job}");
+        if action == "pause" {
+            api.post("/api/downloads/1/resume", &cookie, json!({}))
+                .await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn websocket_streams_downloads() {
     use tokio_tungstenite::tungstenite::Message;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -372,9 +463,14 @@ async fn websocket_streams_downloads() {
     let v: Value = serde_json::from_str(&text).unwrap();
     assert!(v["downloads"].is_array(), "{v}");
 
+    // The same list is not sent again, but the connection stays in use.
+    let idle = tokio::time::timeout(Duration::from_secs(3), ws.next());
+    let idle = idle.await.unwrap().unwrap().unwrap();
+    assert!(idle.is_ping(), "{idle:?}");
+
     api.post("/api/logout", &cookie, json!({})).await;
     let closed = tokio::time::timeout(Duration::from_secs(4), async {
-        while let Some(Ok(Message::Text(_))) = ws.next().await {}
+        while let Some(Ok(_)) = ws.next().await {}
     });
     assert!(closed.await.is_ok(), "stream continued after sign-out");
 }

@@ -4,9 +4,11 @@
   import Detail from './Detail.svelte';
   import DownloadList from './DownloadList.svelte';
   import Login from './Login.svelte';
+  import PauseDialog from './PauseDialog.svelte';
   import SettingsDialog from './SettingsDialog.svelte';
   import SpeedStrip from './SpeedStrip.svelte';
   import Icon from './Icon.svelte';
+  import logo from '../../packaging/rustle.svg';
   import { api } from './lib/api.js';
   import { speed } from './lib/format.js';
   import { SegmentTracker } from './lib/tracker.js';
@@ -20,6 +22,8 @@
   ];
   const HISTORY = 60;
   const RETRY_MS = 2000;
+  // The server's answer to pausing a download that it cannot resume.
+  const WOULD_DELETE_DATA = 409;
 
   let view = $state('loading'); // loading | login | ready
   let connected = $state(false);
@@ -29,7 +33,7 @@
   let settings = $state.raw(null);
   let filter = $state('all');
   let query = $state('');
-  let dialog = $state(null); // null | 'add' | 'settings' | { remove: job }
+  let dialog = $state(null); // null | 'add' | 'settings' | { remove: job } | { pause: job }
   let error = $state('');
   // The open download lives in the URL hash, so a phone's back button closes it.
   let hash = $state(location.hash);
@@ -99,7 +103,6 @@
       }
       connected = true;
       show(data.downloads);
-      history = [...history.slice(1), data.downloads.reduce((sum, j) => sum + j.speed, 0)];
     };
     ws.onclose = () => {
       if (socket !== ws) return;
@@ -112,9 +115,19 @@
 
   const toggle = (job) =>
     attempt(async () => {
-      await api('POST', `/downloads/${job.id}/${job.status === 'running' ? 'pause' : 'resume'}`);
+      try {
+        await api('POST', `/downloads/${job.id}/${job.status === 'running' ? 'pause' : 'resume'}`);
+      } catch (e) {
+        if (e.status !== WOULD_DELETE_DATA) throw e;
+        dialog = { pause: job };
+      }
       await refresh();
     });
+
+  async function pauseAnyway(job) {
+    await api('POST', `/downloads/${job.id}/pause?discard=true`);
+    await refresh();
+  }
 
   const all = (status, action) =>
     attempt(async () => {
@@ -123,8 +136,10 @@
         targets.map((j) => api('POST', `/downloads/${j.id}/${action}`)),
       );
       await refresh();
-      const failed = results.find((r) => r.status === 'rejected');
+      const failed = results.find((r) => r.status === 'rejected' && r.reason.status !== WOULD_DELETE_DATA);
       if (failed) throw failed.reason;
+      const kept = targets.filter((_, i) => results[i].status === 'rejected').map((j) => j.file_name);
+      if (kept.length) throw new Error(`Not paused, because that would delete their data: ${kept.join(', ')}`);
     });
 
   async function remove(job, deleteFile) {
@@ -143,6 +158,11 @@
     location.hash = '';
   }
 
+  // The server sends the list only when it changes, but the chart moves on every second.
+  setInterval(() => {
+    if (connected) history = [...history.slice(1), jobs.reduce((sum, j) => sum + j.speed, 0)];
+  }, 1000);
+
   connect();
 </script>
 
@@ -155,7 +175,7 @@
 {:else}
   <div class={["app", selected && "with-detail"]}>
     <header class="top">
-      <div class="brand"><Icon name="logo" /> Rustle</div>
+      <div class="brand"><img src={logo} alt="" /> Rustle</div>
       <label class="search">
         <span class="sr">Search downloads</span>
         <input type="search" placeholder="Search downloads" bind:value={query} />
@@ -230,5 +250,7 @@
     <SettingsDialog {settings} onclose={() => (dialog = null)} onsaved={(s) => (settings = s)} />
   {:else if dialog?.remove}
     <DeleteDialog job={dialog.remove} onclose={() => (dialog = null)} onremove={remove} />
+  {:else if dialog?.pause}
+    <PauseDialog job={dialog.pause} onclose={() => (dialog = null)} onpause={pauseAnyway} />
   {/if}
 {/if}

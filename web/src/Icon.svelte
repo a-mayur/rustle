@@ -1,6 +1,5 @@
 <script>
   const PATHS = {
-    logo: 'M5 4v9M12 4v16M19 4v9',
     plus: 'M12 5v14M5 12h14',
     play: 'M7 4.5v15l12-7.5z',
     pause: 'M8 5v14M16 5v14',

@@ -1,14 +1,17 @@
-# Rustle
+# <img src="packaging/rustle.svg" width="44" valign="middle" alt=""> Rustle
 
 Rustle is an open-source download manager written in Rust. The goal is fast, parallel,
 resumable downloads with a native desktop app (Slint), a headless server for Docker and
 Unraid with a web UI (Svelte), and a browser extension for Chrome and Firefox.
 
+![Adding a download in the Rustle desktop app and watching 8 connections fetch it in parallel](docs/images/desktop-demo.gif)
+
 ## Status
 
-**Iteration 3 (web UI).** Rustle runs as a headless server in Docker with a web UI for
-desktop and phone browsers, a REST API and password sign-in. It downloads over parallel
-connections with dynamic splitting, retries, speed limits and crash-safe resume.
+**Iteration 4 (desktop app).** Rustle runs as a desktop app on Windows, macOS and Linux, as a
+headless server with a web UI in Docker, and as a command-line tool. All three use the same
+engine: parallel connections with dynamic splitting, retries, speed limits and crash-safe
+resume.
 
 | Iteration | Scope | Status |
 |-----------|-------|--------|
@@ -16,20 +19,70 @@ connections with dynamic splitting, retries, speed limits and crash-safe resume.
 | 1 | Parallel segmented engine, resume, speed limits | done |
 | 2 | Server API, login, Docker image, Unraid template | done |
 | 3 | Svelte web UI | done |
-| 4 | Slint desktop app | planned |
+| 4 | Slint desktop app | done |
 | 5 | Chrome and Firefox extension | planned |
 | 6 | Queues, categories, scheduling | planned |
 | 7 | Hardening and 1.0 release | planned |
+
+## Desktop app
+
+| Windows | macOS |
+|:---:|:---:|
+| ![Rustle on Windows in light mode: download list, speed chart, file map and speed per connection](docs/images/desktop-windows.png) | ![Rustle with a macOS window frame in dark mode, showing the same download list and details](docs/images/desktop-macos.png) |
+
+<sub>Recorded with a local test server. The Windows pictures show the Windows program running
+under Wine. The macOS picture shows the same app running on Linux. The window frames are drawn.</sub>
+
+Get the file for your system from [Releases](https://github.com/a-mayur/rustle/releases):
+
+| System | File | Install |
+|--------|------|---------|
+| Windows 10 and 11, x64 | `rustle-desktop-<version>-windows-x64-setup.exe` | Run it. It needs no administrator. |
+| macOS 11 or newer | `rustle-desktop-<version>-macos-arm64.dmg` (Apple Silicon) or `-macos-x64.dmg` (Intel) | Open it and drag Rustle to Applications. |
+| Ubuntu 22.04, Debian 12, Raspberry Pi OS 12 (64-bit) or newer | `rustle-desktop-<version>-linux-x64.deb` or `-linux-arm64.deb` | `sudo apt install ./<file>` |
+
+The app is not code-signed, so Windows and macOS warn on the first start:
+
+- **Windows:** choose **More info > Run anyway**.
+- **macOS:** clear the download flag, then open Rustle:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Rustle.app
+```
+
+How it works:
+
+- The app downloads by itself. It needs no server and no sign-in.
+- **Add URL** (`Ctrl+N`, or `Cmd+N` on macOS) checks the link first and shows its size and
+  whether it supports parallel connections and resume.
+- Closing the window keeps Rustle running in the tray, so downloads go on. **Quit** in the
+  window or the tray menu ends it. Unfinished downloads continue at the next start.
+- A notification tells you when a download finishes or fails.
+- Some servers cannot resume a download. Rustle asks before it pauses one, because the part
+  that is already downloaded is lost. **Pause all** leaves it running and says so.
+- **Settings** holds the downloads folder, the speed limit, the number of connections, **Start
+  Rustle when I sign in**, and **Watch the clipboard for download links**. Both are off until
+  you turn them on. The clipboard is only read on your computer, and only web links to common
+  file types open the Add dialog.
+- Light and dark mode follow the system.
+- GNOME shows tray icons only with the AppIndicator extension, which Ubuntu includes. Without
+  it, start Rustle again to bring the window back.
+- The app also serves the [API](#api) on `127.0.0.1:8760`, for the browser extension of
+  iteration 5. Nothing can sign in to it yet. If another program uses that port, for example
+  `rustle-server`, the app says so and downloads still work.
 
 ## Platforms
 
 | OS | Architectures |
 |----|---------------|
-| Linux (static musl) | x86_64, aarch64 (including Raspberry Pi 4 and 5 on 64-bit OS) |
+| Linux | x86_64, aarch64 (including Raspberry Pi 4 and 5 on 64-bit OS) |
 | Windows | x86_64 |
 | macOS | Apple Silicon, Intel |
 
-## Usage
+On Linux, the command-line tool and the server are static and run on any distribution. The
+desktop app uses the system's libraries.
+
+## Command line
 
 ```bash
 rustle get https://example.com/file.iso
@@ -60,13 +113,21 @@ Exit codes: 0 success, 1 download error, 2 bad arguments.
 3. When a connection finishes its range, it takes over half of the largest range still
    running. Ranges below 512 KB are not split.
 4. A dropped connection or a 5xx/408/429 response is retried up to 5 times with
-   exponential backoff (0.5 s, 1 s, 2 s, ...), continuing from the last written byte.
+   exponential backoff (0.5 s, 1 s, 2 s, ...), continuing from the last written byte. A
+   connection that still fails leaves its range to the others, because some servers allow
+   only a few at a time. The download fails only when no connection is left.
 5. Every second, written data is flushed to disk and the range positions are saved to
-   SQLite. Positions are saved only after the data they describe is on disk.
+   SQLite. Positions are saved only after the data they describe is on disk. A power cut can
+   cost the last seconds of progress.
 6. When every byte has arrived, `<file>.part` is renamed to `<file>`.
 
 Servers without range support are downloaded over 1 connection.
-At most 16 connections go to one host across all running downloads.
+At most 32 connections go to one host across all running downloads. A download that has to
+wait for a free one shows "Waiting for a connection".
+
+When a server is busy or cannot be reached, Rustle keeps the download running, shows
+"Waiting for the server" and tries again every 30 seconds. `rustle get` ends with an error
+instead; run it again to resume.
 
 ### Resume
 
@@ -86,16 +147,30 @@ State is stored in SQLite at `$RUSTLE_DB`, or by default:
 | macOS | `~/Library/Application Support/rustle/state.db` |
 | Windows | `%LOCALAPPDATA%\rustle\state.db` |
 
+The desktop app keeps its own list in `desktop.db` in the same folder.
+
 ## Server (Docker and Unraid)
 
 The image holds one static binary and a CA bundle: about 13 MB, on `scratch`, for
 `linux/amd64` and `linux/arm64` (Raspberry Pi 4 and 5 on 64-bit OS).
 
+Create the two folders first, owned by the user Rustle runs as. If Docker creates them, they
+belong to root and Rustle stops with a "not writable" message.
+
+```bash
+sudo mkdir -p /mnt/user/appdata/rustle /mnt/user/downloads
+```
+
+```bash
+sudo chown 99:100 /mnt/user/appdata/rustle /mnt/user/downloads
+```
+
 ```bash
 docker run -d --name rustle -p 8760:8760 -e RUSTLE_PASSWORD='choose a password' -v /mnt/user/appdata/rustle:/config -v /mnt/user/downloads:/downloads ghcr.io/a-mayur/rustle:latest
 ```
 
-On Unraid, use the template in `docker/unraid/rustle.xml`.
+On Unraid, use the template in `docker/unraid/rustle.xml` instead. Unraid creates missing
+folders with the right owner.
 
 | Variable | Default | Meaning |
 |----------|---------|---------|
@@ -114,12 +189,20 @@ second of progress is downloaded again.
 
 ### Web UI
 
+![Rustle web UI in dark mode: download list, live speed chart, file map and speed per connection](docs/images/web-dark.png)
+
+| Downloads on a phone | Live details | Add a download |
+|:---:|:---:|:---:|
+| <img src="docs/images/web-phone-list.png" width="260" alt="Download list on a phone"> | <img src="docs/images/web-phone-details.png" width="260" alt="File map and connections on a phone"> | <img src="docs/images/web-phone-add.png" width="260" alt="Add download dialog on a phone, showing the file size"> |
+
 Open `http://SERVER:8760/` and sign in. On Unraid, use the container's **WebUI** button.
 
 - **Add URL** checks the link first and shows its size and whether it supports parallel
   connections and resume.
 - Click a download to see its file map, the speed of each connection, and the pause,
   resume and delete buttons. The file map is shown while the download runs.
+- Some servers cannot resume a download. Rustle asks before it pauses one, because the part
+  that is already downloaded is lost. **Pause all** leaves it running and says so.
 - **Settings** holds the speed limit, the default folder, the default number of
   connections, and the password. The speed limit applies to running downloads at once.
 - Folders are always inside the downloads directory. Rustle creates them when needed.
@@ -164,14 +247,14 @@ Every route except `health` and `login` needs the session cookie from `login` or
 | `GET /api/tokens` | | API tokens without their values (*session*) |
 | `POST /api/tokens` | `{"name"}` | 201 `{"id", "name", "created_at", "token"}`; the token is shown only here (*session*) |
 | `DELETE /api/tokens/{id}` | | 204 (*session*) |
-| `POST /api/probe` | `{"url"}` | `{"total", "ranges", "etag", "last_modified"}` |
+| `POST /api/probe` | `{"url"}` | `{"total", "ranges", "resumable", "etag", "last_modified"}` |
 | `GET /api/downloads` | | list of downloads |
 | `POST /api/downloads` | `{"url", "file_name"?, "folder"?, "connections"?}` | 201 and the download; starts at once. `folder` and `connections` default to the settings |
 | `GET /api/downloads/{id}` | | one download |
-| `POST /api/downloads/{id}/pause` | | the download, `paused`; progress is saved first |
+| `POST /api/downloads/{id}/pause?discard=true` | | the download, `paused`, or `done` when it finished meanwhile; progress is saved first. 409 when it cannot be resumed; `discard=true` pauses it anyway and deletes its data |
 | `POST /api/downloads/{id}/resume` | | the download, `running` (from `paused` or `failed`) |
 | `DELETE /api/downloads/{id}?delete_file=true` | | 204; unfinished data is always deleted, a finished file only with `delete_file=true` |
-| `GET /api/events` | | WebSocket; sends `{"downloads": [...]}` every second, closes when the caller is signed out |
+| `GET /api/events` | | WebSocket; sends `{"downloads": [...]}` when something changed, at most once a second, and a ping otherwise. Closes when the caller is signed out |
 
 A download looks like this:
 
@@ -183,7 +266,8 @@ A download looks like this:
  "created_at": 1797871003}
 ```
 
-`status` is `running`, `paused`, `failed` (see `error`) or `done`. Sizes are bytes, `speed` is
+`status` is `running`, `paused`, `failed` (see `error`) or `done`. A `running` download with
+an `error` waits for the server. Sizes are bytes, `speed` is
 bytes per second averaged over the last few seconds. `folder` is relative to the downloads
 directory. `segments` lists the byte ranges `[start, end)` of a running download, with bytes
 before `pos` done; it is empty otherwise (one range is shown above to keep it short).
@@ -243,7 +327,7 @@ cargo run --release -p rustle-core --example testserver -- 209715200 18081 10000
 
 ## Build from source
 
-Requires Rust 1.85 or newer, and Node 22.12 or newer for the web UI, which `rustle-server`
+Requires Rust 1.89 or newer, and Node 22.12 or newer for the web UI, which `rustle-server`
 embeds. Build the web UI once before any `cargo` command that covers the whole workspace:
 
 ```bash
@@ -255,6 +339,15 @@ cargo build --release
 ```
 
 The binaries are `target/release/rustle` and `target/release/rustle-server`.
+
+The desktop app needs Rust 1.95 or newer and does not need Node. On Debian and Ubuntu, install
+`pkg-config` and `libfontconfig1-dev` first:
+
+```bash
+cargo build --release -p rustle-desktop
+```
+
+`packaging/` holds the scripts that turn it into an installer for each system.
 
 Static Linux binary:
 
@@ -280,30 +373,38 @@ The pipeline in `.github/workflows/ci.yml` runs only when you push a version tag
 sets the version, so there is no file to edit first:
 
 ```bash
-git tag v0.0.3
+git tag v0.0.4
 ```
 
 ```bash
-git push origin v0.0.3
+git push origin v0.0.4
 ```
 
-It checks, tests and builds every platform. Only when all of that passes does it create the
-GitHub release `v0.0.3` with these files:
+It checks, tests and builds every platform, then installs and starts the desktop app on Windows,
+macOS (Apple Silicon) and Linux. Only when all of that passes does it create the GitHub release
+`v0.0.4` with these files:
 
 | File | Contents |
 |------|----------|
-| `rustle-0.0.3-windows-x64.exe` | command-line client |
-| `rustle-server-0.0.3-windows-x64.exe` | server with web UI |
-| `rustle-0.0.3-macos-arm64.dmg`, `rustle-0.0.3-macos-x64.dmg` | both programs, for Apple Silicon and Intel |
-| `rustle-0.0.3-linux-x64.tar.gz`, `rustle-0.0.3-linux-arm64.tar.gz` | both programs, static |
+| `rustle-desktop-0.0.4-windows-x64-setup.exe` | desktop app, installer |
+| `rustle-desktop-0.0.4-macos-arm64.dmg`, `rustle-desktop-0.0.4-macos-x64.dmg` | desktop app, for Apple Silicon and Intel |
+| `rustle-desktop-0.0.4-linux-x64.deb`, `rustle-desktop-0.0.4-linux-arm64.deb` | desktop app, Debian package |
+| `rustle-0.0.4-windows-x64.exe` | command-line client |
+| `rustle-server-0.0.4-windows-x64.exe` | server with web UI |
+| `rustle-0.0.4-macos-arm64.dmg`, `rustle-0.0.4-macos-x64.dmg` | command-line client and server |
+| `rustle-0.0.4-linux-x64.tar.gz`, `rustle-0.0.4-linux-arm64.tar.gz` | command-line client and server, static |
 
-It also pushes the Docker image to `ghcr.io/a-mayur/rustle` as `:0.0.3` and `:latest`. No
+The run also keeps a `screenshot-windows-x64` and a `screenshot-macos-arm64` file with the
+desktop app on a real Windows and a real Mac. They are not part of the release.
+
+It also starts the Docker image once to check it, and then pushes it to
+`ghcr.io/a-mayur/rustle` as `:0.0.4` and `:latest`. No
 secrets are needed. GitHub makes a new package private, so nobody else can pull it at first.
 Make it public once, after the first release: open the package from the repository page, then
 **Package settings > Danger Zone > Change visibility > Public**.
 
-The programs are not code-signed. Windows SmartScreen warns on first start. macOS blocks
-them until you copy them out of the `.dmg` and clear the download flag:
+The programs are not code-signed. For the command-line programs on macOS, copy them out of the
+`.dmg` and clear the download flag:
 
 ```bash
 xattr -d com.apple.quarantine rustle rustle-server
@@ -319,6 +420,10 @@ npm --prefix web test
 cargo test
 ```
 
+```bash
+cargo test -p rustle-desktop
+```
+
 ## Project layout
 
 ```
@@ -332,9 +437,16 @@ crates/
   rustle-api/    REST API, WebSocket stream, sign-in (axum)
   rustle-server/ `rustle-server` binary for Docker: config, PUID/PGID, health check, embedded web UI
   rustle-cli/    `rustle` command-line client
+  rustle-desktop/ `rustle-desktop` app (Slint)
+    ui/             window, dialogs, tray menu, icons
+    src/main.rs     start-up, and what each button does
+    src/view.rs     speeds, chart, filters
+    src/system.rs   clipboard, notifications, start at sign-in
 web/             web UI (Svelte and Vite)
+packaging/       desktop installers, icons, and the start-up check that the pipeline runs
 docker/
   Dockerfile         server image from prebuilt static binaries
+  smoke.sh           start-up check of the image that the pipeline runs before the push
   unraid/rustle.xml  Unraid template
 ```
 

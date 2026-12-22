@@ -21,12 +21,14 @@ cargo fmt --all
 ```
 
 ```bash
-cargo clippy --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 ```bash
-cargo test
+cargo test --workspace
 ```
+
+The desktop app needs `pkg-config` and `libfontconfig1-dev` on Debian and Ubuntu.
 
 ## Guidelines
 

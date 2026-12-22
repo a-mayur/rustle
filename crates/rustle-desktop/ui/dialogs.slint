@@ -1,0 +1,240 @@
+import { State, Logic, Theme, Dialog, Status, Settings } from "state.slint";
+import { Btn, Field, Labeled, Check, Hint, ErrorText, Modal } from "widgets.slint";
+
+export component AddDialog inherits Modal {
+    title: "Add download";
+    property <string> error;
+
+    function submit() {
+        root.error = Logic.add(State.add-url, name.text, folder.text, connections.text);
+        if (root.error == "") {
+            State.dialog = Dialog.none;
+        }
+    }
+
+    init => {
+        connections.text = State.settings.connections;
+        url.focus();
+        check.running = State.add-url != "";
+    }
+
+    // Checks the link shortly after typing stops.
+    check := Timer {
+        interval: 400ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            Logic.probe(State.add-url);
+        }
+    }
+
+    Labeled {
+        label: "URL";
+        url := Field {
+            label: "URL";
+            placeholder: "https://";
+            text <=> State.add-url;
+            edited => {
+                State.probe = { busy: false, error: "", size: "", note: "" };
+                check.restart();
+                check.running = true;
+            }
+            accepted => { root.submit(); }
+        }
+    }
+
+    Rectangle {
+        height: max(38px, answer.preferred-height);
+        border-radius: 9px;
+        background: Theme.surface-2;
+        answer := HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-top: 8px;
+            padding-bottom: 8px;
+            spacing: 10px;
+            if State.probe.size != "" : Text { text: State.probe.size; color: Theme.fg; font-weight: 700; horizontal-stretch: 0; }
+            Text {
+                horizontal-stretch: 1;
+                wrap: word-wrap;
+                text: State.probe.busy ? "Checking the link…" : State.probe.error != "" ? State.probe.error : State.probe.note != "" ? State.probe.note : "Paste a link to see its size.";
+                color: State.probe.error != "" ? Theme.bad : State.probe.note != "" ? Theme.fg : Theme.muted;
+            }
+        }
+    }
+
+    Labeled {
+        label: "File name";
+        name := Field {
+            label: "File name";
+            placeholder: Logic.name-from-url(State.add-url) == "" ? "Name for the file" : Logic.name-from-url(State.add-url);
+            accepted => { root.submit(); }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 12px;
+        Labeled {
+            label: "Folder";
+            horizontal-stretch: 1;
+            folder := Field {
+                label: "Folder";
+                placeholder: State.settings.folder;
+                accepted => { root.submit(); }
+            }
+        }
+        Labeled {
+            label: "Connections";
+            width: 110px;
+            connections := Field {
+                label: "Connections";
+                input-type: number;
+                accepted => { root.submit(); }
+            }
+        }
+    }
+
+    Hint { text: "Folders are created inside \{State.settings.folder}, for example iso/linux."; }
+    if root.error != "" : ErrorText { text: root.error; }
+
+    HorizontalLayout {
+        alignment: end;
+        spacing: 10px;
+        Btn { text: "Cancel"; in-dialog: true; clicked => { State.dialog = Dialog.none; } }
+        Btn { text: "Download"; primary: true; in-dialog: true; clicked => { root.submit(); } }
+    }
+}
+
+export component SettingsDialog inherits Modal {
+    title: "Settings";
+    property <string> error;
+
+    init => { limit.focus(); }
+
+    function submit() {
+        root.error = Logic.save-settings(State.settings);
+        if (root.error == "") {
+            State.dialog = Dialog.none;
+        }
+    }
+
+    Labeled {
+        label: "Save downloads in";
+        HorizontalLayout {
+            spacing: 10px;
+            Rectangle {
+                height: 38px;
+                border-radius: 9px;
+                background: Theme.surface-2;
+                horizontal-stretch: 1;
+                Text {
+                    x: 12px;
+                    width: parent.width - 24px;
+                    text: State.settings.folder;
+                    color: Theme.fg;
+                    overflow: elide;
+                }
+            }
+            Btn { text: "Change…"; label: "Change download folder"; height: 38px; in-dialog: true; clicked => { Logic.choose-folder(); } }
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 12px;
+        Labeled {
+            label: "Speed limit for all downloads, MB/s";
+            horizontal-stretch: 1;
+            limit := Field {
+                label: "Speed limit for all downloads, MB/s";
+                placeholder: "No limit";
+                input-type: decimal;
+                text: State.settings.limit;
+                edited => { State.settings.limit = self.text; }
+                accepted => { root.submit(); }
+            }
+        }
+        Labeled {
+            label: "Connections";
+            width: 110px;
+            connections := Field {
+                label: "Connections per download";
+                input-type: number;
+                text: State.settings.connections;
+                edited => { State.settings.connections = self.text; }
+                accepted => { root.submit(); }
+            }
+        }
+    }
+    Hint { text: "The speed limit applies at once. Folder and connections apply to new downloads."; }
+
+    Check { text: "Start Rustle when I sign in"; checked: State.settings.autostart; changed checked => { State.settings.autostart = self.checked; } }
+    Check { text: "Watch the clipboard for download links"; checked: State.settings.clipboard; changed checked => { State.settings.clipboard = self.checked; } }
+
+    if State.api-error != "" : ErrorText { text: State.api-error; }
+    if root.error != "" : ErrorText { text: root.error; }
+
+    HorizontalLayout {
+        alignment: end;
+        spacing: 10px;
+        Btn { text: "Cancel"; in-dialog: true; clicked => { State.dialog = Dialog.none; } }
+        Btn { text: "Save settings"; primary: true; in-dialog: true; clicked => { root.submit(); } }
+    }
+}
+
+export component RemoveDialog inherits Modal {
+    title: "Delete download?";
+    card-width: 420px;
+    property <bool> done: State.details.status == Status.done;
+
+    init => { cancel.focus(); }
+
+    Text { text: State.details.name; color: Theme.fg; wrap: word-wrap; }
+    delete-file := Check {
+        visible: root.done;
+        height: root.done ? 32px : 0px;
+        text: "Also delete the file from disk";
+    }
+    if !root.done : Hint { text: "The part that is already downloaded is deleted too."; }
+
+    HorizontalLayout {
+        alignment: end;
+        spacing: 10px;
+        cancel := Btn { text: "Cancel"; in-dialog: true; clicked => { State.dialog = Dialog.none; } }
+        Btn {
+            text: "Delete";
+            danger: true;
+            primary: true;
+            in-dialog: true;
+            clicked => {
+                State.dialog = Dialog.none;
+                Logic.remove(State.details.id, delete-file.checked);
+            }
+        }
+    }
+}
+
+export component PauseDialog inherits Modal {
+    title: "Pause and start over later?";
+    card-width: 420px;
+
+    init => { keep.focus(); }
+
+    Text { text: State.details.name; color: Theme.fg; wrap: word-wrap; }
+    Hint { text: "The server cannot resume this download. A pause deletes the part that is already downloaded."; }
+
+    HorizontalLayout {
+        alignment: end;
+        spacing: 10px;
+        keep := Btn { text: "Keep downloading"; in-dialog: true; clicked => { State.dialog = Dialog.none; } }
+        Btn {
+            text: "Pause anyway";
+            danger: true;
+            primary: true;
+            in-dialog: true;
+            clicked => {
+                State.dialog = Dialog.none;
+                Logic.pause-anyway(State.details.id);
+            }
+        }
+    }
+}

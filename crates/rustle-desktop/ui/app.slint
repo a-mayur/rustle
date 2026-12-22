@@ -1,0 +1,517 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { State, Logic, Theme, Dialog, Status, Download, Segment, Details, Summary, Probe, Settings } from "state.slint";
+import { Btn, Field, Icon, ErrorText } from "widgets.slint";
+import { AddDialog, SettingsDialog, RemoveDialog, PauseDialog } from "dialogs.slint";
+
+export { State, Logic, Theme, Dialog, Status, Download, Segment, Details, Summary, Probe, Settings }
+
+component TopBar inherits Rectangle {
+    height: 60px;
+    background: Theme.surface;
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 10px;
+        HorizontalLayout {
+            width: 192px;
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Image { source: @image-url("../../../packaging/rustle.svg"); width: 36px; height: 36px; }
+            }
+            Text { text: "Rustle"; color: Theme.fg; font-size: 17px; font-weight: 650; vertical-alignment: center; }
+        }
+        VerticalLayout {
+            alignment: center;
+            max-width: 420px;
+            horizontal-stretch: 1000;
+            Field {
+                label: "Search downloads";
+                placeholder: "Search downloads";
+                in-dialog: false;
+                text <=> State.query;
+                edited => { Logic.refresh(); }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        VerticalLayout {
+            alignment: center;
+            Btn {
+                text: "Add URL";
+                primary: true;
+                icon: @image-url("icons/plus.svg");
+                clicked => { Logic.open-add(""); }
+            }
+        }
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+}
+
+component Filter inherits Rectangle {
+    in property <string> text;
+    in property <string> key;
+    in property <int> count;
+    property <bool> active: State.filter == root.key;
+
+    accessible-role: button;
+    accessible-label: "\{root.text}, \{root.count}";
+    accessible-checkable: true;
+    accessible-checked: root.active;
+    accessible-action-default => { root.choose(); }
+
+    function choose() {
+        State.filter = root.key;
+        Logic.refresh();
+    }
+
+    height: 36px;
+    border-radius: 9px;
+    background: root.active ? Theme.accent-soft : touch.has-hover ? Theme.surface-2 : transparent;
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        Text { text: root.text; color: Theme.fg; font-weight: 500; vertical-alignment: center; horizontal-stretch: 1; }
+        Text { text: root.count; color: Theme.muted; vertical-alignment: center; }
+    }
+    fs := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: State.dialog == Dialog.none;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.choose();
+                return accept;
+            }
+            reject
+        }
+        touch := TouchArea { mouse-cursor: pointer; clicked => { root.choose(); } }
+    }
+    if fs.has-focus : Rectangle { border-radius: 9px; border-width: 2px; border-color: Theme.accent; }
+}
+
+component Sidebar inherits VerticalLayout {
+    width: 208px;
+    padding: 12px;
+    spacing: 2px;
+    Filter { text: "All"; key: "all"; count: State.counts[0]; }
+    Filter { text: "Downloading"; key: "running"; count: State.counts[1]; }
+    Filter { text: "Paused"; key: "paused"; count: State.counts[2]; }
+    Filter { text: "Failed"; key: "failed"; count: State.counts[3]; }
+    Filter { text: "Done"; key: "done"; count: State.counts[4]; }
+    Rectangle { vertical-stretch: 1; }
+    HorizontalLayout {
+        Btn { text: "Settings"; flat: true; icon: @image-url("icons/gear.svg"); clicked => { Logic.open-settings(); } }
+        Rectangle { }
+    }
+    HorizontalLayout {
+        Btn { text: "Quit"; flat: true; icon: @image-url("icons/exit.svg"); clicked => { Logic.quit(); } }
+        Rectangle { }
+    }
+}
+
+component Fact inherits VerticalLayout {
+    in property <string> name;
+    in property <string> value;
+    in property <length> size: 17px;
+    alignment: end;
+    spacing: 2px;
+    Text { text: root.name; color: Theme.muted; font-size: 13px; }
+    Text { text: root.value; color: Theme.fg; font-size: root.size; font-weight: 650; }
+}
+
+component SpeedPanel inherits Rectangle {
+    height: 100px;
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: Theme.line;
+    background: Theme.surface;
+    accessible-role: groupbox;
+    accessible-label: "Transfer summary";
+    HorizontalLayout {
+        padding: 16px;
+        padding-left: 20px;
+        padding-right: 20px;
+        spacing: 28px;
+        Fact { name: "Speed"; value: State.summary.speed; size: 24px; min-width: 130px; }
+        Fact { name: "Connections"; value: State.summary.connections; min-width: 76px; }
+        Fact { name: "Time left"; value: State.summary.time-left; min-width: 96px; }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 4px;
+            chart := Rectangle {
+                vertical-stretch: 1;
+                accessible-role: image;
+                accessible-label: "Download speed over the last minute";
+                Path {
+                    width: 100%;
+                    height: 100%;
+                    viewbox-width: 119;
+                    viewbox-height: 40;
+                    fit: ImageFit.fill;
+                    commands: State.summary.area;
+                    fill: Theme.accent-soft;
+                }
+                Path {
+                    width: 100%;
+                    height: 100%;
+                    viewbox-width: 119;
+                    viewbox-height: 40;
+                    fit: ImageFit.fill;
+                    commands: State.summary.line;
+                    stroke: Theme.accent;
+                    stroke-width: 2px;
+                }
+            }
+            HorizontalLayout {
+                Text { text: "Last 60 s"; color: Theme.muted; font-size: 12px; horizontal-stretch: 1; }
+                Text { text: "Peak \{State.summary.peak}"; color: Theme.muted; font-size: 12px; }
+            }
+        }
+    }
+}
+
+component Progress inherits Rectangle {
+    in property <float> value;
+    in property <color> fill;
+    height: 6px;
+    border-radius: 3px;
+    background: Theme.surface-2;
+    Rectangle {
+        x: 0;
+        // An unknown size shows a full, faded bar.
+        width: root.value < 0 ? parent.width : parent.width * root.value;
+        opacity: root.value < 0 ? 0.35 : 1;
+        border-radius: 3px;
+        background: root.fill;
+    }
+}
+
+component Row inherits Rectangle {
+    in property <Download> data;
+    in property <bool> last;
+    property <bool> active: State.selected == root.data.id;
+
+    accessible-role: list-item;
+    accessible-label: "\{root.data.name}, \{root.data.info}";
+    accessible-item-selected: root.active;
+    accessible-action-default => { root.select(); }
+
+    function select() {
+        State.selected = root.data.id;
+        Logic.refresh();
+    }
+
+    height: 74px;
+    background: root.active ? Theme.accent-soft : touch.has-hover ? Theme.bg : Theme.surface;
+
+    fs := FocusScope {
+        focus-on-click: false;
+        focus-on-tab-navigation: State.dialog == Dialog.none;
+        key-pressed(event) => {
+            if (event.text == " " || event.text == Key.Return) {
+                root.select();
+                return accept;
+            }
+            reject
+        }
+        touch := TouchArea { mouse-cursor: pointer; clicked => { root.select(); } }
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 12px;
+        spacing: 14px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 42px;
+                height: 42px;
+                border-radius: 9px;
+                background: Theme.surface-2;
+                Text { text: root.data.kind; color: Theme.muted; font-size: 11px; font-weight: 700; }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 5px;
+            Text { text: root.data.name; color: Theme.fg; font-weight: 500; overflow: elide; }
+            Progress {
+                value: root.data.progress;
+                fill: Theme.status(root.data.status);
+            }
+            Text {
+                text: root.data.info;
+                color: root.data.status == Status.failed ? Theme.bad : Theme.muted;
+                font-size: 13px;
+                overflow: elide;
+            }
+        }
+        Text {
+            width: 48px;
+            text: root.data.percent;
+            color: root.data.status == Status.done ? Theme.ok : Theme.fg;
+            font-weight: 650;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+        VerticalLayout {
+            alignment: center;
+            width: 36px;
+            if root.data.status != Status.done : Btn {
+                flat: true;
+                label: (root.data.status == Status.running ? "Pause " : "Resume ") + root.data.name;
+                icon: root.data.status == Status.running ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
+                clicked => { Logic.toggle(root.data.id); }
+            }
+        }
+    }
+    if !root.last : Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+    if fs.has-focus : Rectangle { border-width: 2px; border-color: Theme.accent; border-radius: 9px; }
+}
+
+component Connection inherits HorizontalLayout {
+    in property <Segment> data;
+    height: 22px;
+    spacing: 8px;
+    VerticalLayout {
+        alignment: center;
+        Rectangle { width: 10px; height: 10px; border-radius: 3px; background: Theme.segment(root.data.color); }
+    }
+    Text { text: "from \{root.data.from}"; color: Theme.muted; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; preferred-width: 0; overflow: elide; }
+    Text { text: "\{root.data.left} left"; color: Theme.muted; font-size: 13px; vertical-alignment: center; horizontal-stretch: 1; preferred-width: 0; overflow: elide; }
+    Text { width: 80px; text: root.data.speed; color: Theme.fg; font-size: 13px; font-weight: 650; vertical-alignment: center; horizontal-alignment: right; }
+}
+
+component Line inherits HorizontalLayout {
+    in property <string> name;
+    in property <string> value;
+    spacing: 10px;
+    Text { width: 92px; text: root.name; color: Theme.muted; font-size: 14px; }
+    // The zero preferred width makes long text wrap instead of widening the panel.
+    Text { text: root.value; color: Theme.fg; font-size: 14px; wrap: word-wrap; horizontal-stretch: 1; preferred-width: 0; }
+}
+
+component Heading inherits Text {
+    color: Theme.muted;
+    font-size: 13px;
+    font-weight: 650;
+}
+
+component DetailPanel inherits Rectangle {
+    property <Details> d: State.details;
+    width: 340px;
+    background: Theme.surface;
+    accessible-role: groupbox;
+    accessible-label: "Download details";
+    Rectangle { x: 0; width: 1px; background: Theme.line; }
+
+    VerticalLayout {
+        padding-left: 1px;
+        HorizontalLayout {
+            padding: 16px;
+            padding-bottom: 8px;
+            spacing: 8px;
+            Text { text: root.d.name; color: Theme.fg; font-size: 16px; font-weight: 650; wrap: word-wrap; horizontal-stretch: 1; preferred-width: 0; }
+            VerticalLayout {
+                alignment: start;
+                Btn {
+                    flat: true;
+                    label: "Close details";
+                    icon: @image-url("icons/x.svg");
+                    clicked => {
+                        State.selected = 0;
+                        Logic.refresh();
+                    }
+                }
+            }
+        }
+        scroll := ScrollView {
+            vertical-stretch: 1;
+            content-width: self.visible-width;
+            content-height: max(self.visible-height, content.preferred-height);
+            content := VerticalLayout {
+                alignment: start;
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-bottom: 16px;
+                spacing: 10px;
+                Text { text: root.d.state; color: Theme.status(root.d.status); font-weight: 650; }
+                if root.d.error != "" : ErrorText { text: root.d.error; }
+                if State.segments.length > 0 : Heading { text: "File map"; }
+                if State.segments.length > 0 : map := Rectangle {
+                    height: 28px;
+                    accessible-role: image;
+                    accessible-label: "Parts of the file that are downloaded";
+                    for s in State.segments : Rectangle {
+                        x: s.start * map.width;
+                        width: (s.end - s.start) * map.width;
+                        background: Theme.segment(s.color).with-alpha(0.3);
+                        Rectangle {
+                            x: 0;
+                            width: (s.pos - s.start) * map.width;
+                            background: Theme.segment(s.color);
+                        }
+                    }
+                }
+                if root.d.connections != "" : Heading { text: root.d.connections; }
+                VerticalLayout {
+                    for s in State.segments : VerticalLayout {
+                        if s.active : Connection { data: s; }
+                    }
+                }
+                Rectangle { height: 1px; background: Theme.line; }
+                VerticalLayout {
+                    spacing: 8px;
+                    Line { name: "Size"; value: root.d.size; }
+                    if root.d.downloaded != "" : Line { name: "Downloaded"; value: root.d.downloaded; }
+                    if root.d.speed != "" : Line { name: "Speed"; value: root.d.speed; }
+                    if root.d.time-left != "" : Line { name: "Time left"; value: root.d.time-left; }
+                    Line { name: "Saved in"; value: root.d.folder; }
+                    Line { name: "Server"; value: root.d.server; }
+                    Line { name: "Added"; value: root.d.added; }
+                    Line { name: "URL"; value: root.d.url; }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.line; }
+        HorizontalLayout {
+            padding: 12px;
+            padding-left: 16px;
+            spacing: 8px;
+            alignment: start;
+            if root.d.status != Status.done : Btn {
+                primary: true;
+                text: root.d.status == Status.running ? "Pause" : "Resume";
+                icon: root.d.status == Status.running ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
+                clicked => { Logic.toggle(root.d.id); }
+            }
+            if root.d.status == Status.done : Btn {
+                primary: true;
+                text: "Open folder";
+                icon: @image-url("icons/folder.svg");
+                clicked => { Logic.open-folder(root.d.id); }
+            }
+            Btn { text: "Copy URL"; clicked => { Logic.copy(root.d.url); } }
+            Btn { label: "Delete download"; danger: true; icon: @image-url("icons/trash.svg"); clicked => { State.dialog = Dialog.remove; } }
+        }
+    }
+}
+
+component Content inherits VerticalLayout {
+    padding: 16px;
+    spacing: 14px;
+    if State.error != "" : Rectangle {
+        border-radius: 9px;
+        border-width: 1px;
+        border-color: Theme.bad;
+        background: Theme.surface;
+        vertical-stretch: 0;
+        accessible-role: groupbox;
+        accessible-label: State.error;
+        HorizontalLayout {
+            padding: 4px;
+            padding-left: 14px;
+            spacing: 8px;
+            Text { text: State.error; color: Theme.bad; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; preferred-width: 0; }
+            Btn { flat: true; label: "Dismiss error"; icon: @image-url("icons/x.svg"); clicked => { State.error = ""; } }
+        }
+    }
+    SpeedPanel { }
+    HorizontalLayout {
+        alignment: start;
+        spacing: 8px;
+        Btn { text: "Resume all"; icon: @image-url("icons/play.svg"); enabled: State.counts[2] > 0; clicked => { Logic.resume-all(); } }
+        Btn { text: "Pause all"; icon: @image-url("icons/pause.svg"); enabled: State.counts[1] > 0; clicked => { Logic.pause-all(); } }
+        Btn { text: State.summary.limit; icon: @image-url("icons/gauge.svg"); clicked => { Logic.open-settings(); } }
+    }
+    if State.downloads.length > 0 : area := Rectangle {
+        vertical-stretch: 1;
+        Rectangle {
+            y: 0;
+            height: min(area.height, State.downloads.length * 74px + 2px);
+            border-radius: 14px;
+            border-width: 1px;
+            border-color: Theme.line;
+            background: Theme.surface;
+            clip: true;
+            accessible-role: list;
+            accessible-label: "Downloads";
+            ListView {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: parent.height - 2px;
+                for d[i] in State.downloads : Row { data: d; last: i == State.downloads.length - 1; }
+            }
+        }
+    }
+    if State.downloads.length == 0 : VerticalLayout {
+        vertical-stretch: 1;
+        alignment: center;
+        spacing: 14px;
+        Text {
+            text: State.counts[0] == 0 ? "No downloads yet." : "No downloads match this filter.";
+            color: Theme.muted;
+            horizontal-alignment: center;
+        }
+        if State.counts[0] == 0 : HorizontalLayout {
+            alignment: center;
+            Btn { text: "Add URL"; primary: true; icon: @image-url("icons/plus.svg"); clicked => { Logic.open-add(""); } }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "Rustle";
+    icon: @image-url("../../../packaging/rustle.png");
+    background: Theme.bg;
+    default-font-size: 15px;
+    min-width: 900px;
+    min-height: 520px;
+    preferred-width: 1180px;
+    preferred-height: 720px;
+    forward-focus: keys;
+
+    keys := FocusScope {
+        // A closed dialog takes the focus with it, and shortcuts need it back.
+        property <bool> modal: State.dialog != Dialog.none;
+        changed modal => {
+            if (!self.modal) {
+                self.focus();
+            }
+        }
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        KeyBinding { keys: @keys(Control + N); enabled: State.dialog == Dialog.none; activated => { Logic.open-add(""); } }
+        VerticalLayout {
+            TopBar { }
+            HorizontalLayout {
+                Sidebar { }
+                Content { horizontal-stretch: 1; }
+                if State.selected != 0 : DetailPanel { }
+            }
+        }
+    }
+    if State.dialog == Dialog.add : AddDialog { }
+    if State.dialog == Dialog.settings : SettingsDialog { }
+    if State.dialog == Dialog.remove : RemoveDialog { }
+    if State.dialog == Dialog.pause : PauseDialog { }
+}
+
+export component Tray inherits SystemTrayIcon {
+    icon: @image-url("../../../packaging/rustle-small.png");
+    tooltip: "Rustle";
+    callback open();
+    callback pause-all();
+    callback resume-all();
+    callback quit();
+    clicked => { root.open(); }
+    Menu {
+        MenuItem { title: "Open Rustle"; activated => { root.open(); } }
+        MenuSeparator { }
+        MenuItem { title: "Pause all"; activated => { root.pause-all(); } }
+        MenuItem { title: "Resume all"; activated => { root.resume-all(); } }
+        MenuSeparator { }
+        MenuItem { title: "Quit Rustle"; activated => { root.quit(); } }
+    }
+}

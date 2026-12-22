@@ -35,14 +35,34 @@ export function percent(job) {
   return job.total === 0 ? 0 : (job.downloaded / job.total) * 100;
 }
 
-/** File name in the last URL path segment, or '' when there is none. */
+/** Second line of a row in the download list. */
+export function info(job) {
+  const total = job.total == null ? 'unknown size' : size(job.total);
+  const part = `${size(job.downloaded)} of ${total}`;
+  if (job.status === 'done') return total;
+  if (job.status === 'paused') return `Paused · ${part}`;
+  if (job.status === 'failed') return `Failed · ${job.error}`;
+  if (job.error) return `${part} · Waiting for the server`;
+  if (job.speed === 0 && job.active_connections === 0) return `${part} · Waiting for a connection`;
+  const left = Number.isFinite(eta(job)) ? ` · ${duration(eta(job))} left` : '';
+  return `${part} · ${speed(job.speed)}${left}`;
+}
+
+/** What the server of a checked link can do. */
+export function linkNote(probe) {
+  if (probe.resumable) return 'Parallel connections and resume work';
+  return probe.ranges ? 'Parallel connections, cannot resume' : 'One connection, cannot resume';
+}
+
+/** The name the server gives the file: the last part of the URL path, or '' when it needs one. */
 export function nameFromUrl(url) {
   if (!URL.canParse(url)) return '';
-  const last = new URL(url).pathname.split('/').pop();
+  const last = new URL(url).pathname.split('/').findLast((part) => part) ?? '';
   try {
-    return decodeURIComponent(last);
+    const name = decodeURIComponent(last);
+    return name === '.' || name === '..' || /[/\\]/.test(name) ? '' : name;
   } catch {
-    return last;
+    return '';
   }
 }
 

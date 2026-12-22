@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <!-- For 32 pixels and less: three streams instead of five. -->
+  <rect x="6" y="6" width="244" height="244" rx="56" fill="#f4f6fc" stroke="#b9c4dc" stroke-width="8"/>
+  <g fill="none" stroke-width="34" stroke-linecap="round">
+    <path stroke="#0fb5a6" d="M52 50C52 124 128 108 128 176"/>
+    <path stroke="#ff8a2b" d="M204 50C204 124 128 108 128 176"/>
+    <path stroke="#8b4df0" d="M128 50V176"/>
+  </g>
+  <path d="M88 166H168L128 212Z" fill="#1b1f3b" stroke="#1b1f3b" stroke-width="22" stroke-linejoin="round"/>
+</svg>

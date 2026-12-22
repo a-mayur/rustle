@@ -1,0 +1,144 @@
+// Data and actions shared between the interface and the Rust code.
+import { Palette } from "std-widgets.slint";
+
+export enum Dialog { none, add, settings, remove, pause }
+export enum Status { running, paused, failed, done }
+
+// One row of the download list.
+export struct Download {
+    id: int,
+    name: string,
+    kind: string,
+    status: Status,
+    // 0 to 1, or -1 when the size is unknown.
+    progress: float,
+    percent: string,
+    info: string,
+}
+
+// One connection's part of a file. Positions are fractions of the file.
+export struct Segment {
+    start: float,
+    end: float,
+    pos: float,
+    color: int,
+    active: bool,
+    from: string,
+    left: string,
+    speed: string,
+}
+
+// The download shown in the details panel.
+export struct Details {
+    id: int,
+    name: string,
+    status: Status,
+    state: string,
+    error: string,
+    connections: string,
+    size: string,
+    downloaded: string,
+    speed: string,
+    time-left: string,
+    folder: string,
+    server: string,
+    added: string,
+    url: string,
+}
+
+export struct Summary {
+    speed: string,
+    connections: string,
+    time-left: string,
+    peak: string,
+    limit: string,
+    // SVG path commands in a 119 x 40 box.
+    line: string,
+    area: string,
+}
+
+// Result of checking a link in the add dialog.
+export struct Probe { busy: bool, error: string, size: string, note: string }
+
+export struct Settings {
+    limit: string,
+    folder: string,
+    connections: string,
+    autostart: bool,
+    clipboard: bool,
+}
+
+export global State {
+    in-out property <Dialog> dialog;
+    in-out property <string> error;
+    in-out property <int> selected;
+    in-out property <string> filter: "all";
+    in-out property <string> query;
+    in-out property <string> add-url;
+    in property <[Download]> downloads;
+    in property <[Segment]> segments;
+    // All, downloading, paused, failed, done.
+    in property <[int]> counts: [0, 0, 0, 0, 0];
+    in property <Summary> summary;
+    in property <Details> details;
+    in-out property <Probe> probe;
+    in-out property <Settings> settings;
+    // Why the local API for the browser extension is off; empty when it runs.
+    in property <string> api-error;
+}
+
+export global Logic {
+    // The filter, the search text or the selection changed.
+    callback refresh();
+    callback open-add(url: string);
+    callback open-settings();
+    callback toggle(id: int);
+    // Pause a download that cannot resume, and lose its data.
+    callback pause-anyway(id: int);
+    callback pause-all();
+    callback resume-all();
+    callback probe(url: string);
+    pure callback name-from-url(url: string) -> string;
+    // These return an error message, or an empty string.
+    callback add(url: string, name: string, folder: string, connections: string) -> string;
+    callback save-settings(settings: Settings) -> string;
+    callback choose-folder();
+    callback remove(id: int, delete-file: bool);
+    callback copy(text: string);
+    callback open-folder(id: int);
+    callback quit();
+}
+
+export global Theme {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <color> bg: dark ? #0d1415 : #f4f6f6;
+    out property <color> surface: dark ? #141d1f : #ffffff;
+    out property <color> surface-2: dark ? #1b2629 : #eaeeee;
+    out property <color> line: dark ? #2a383b : #d6dddd;
+    out property <color> fg: dark ? #e3ecec : #142022;
+    out property <color> muted: dark ? #8fa3a5 : #5a6b6d;
+    out property <color> accent: dark ? #3cc4b8 : #0b7f77;
+    out property <color> on-accent: dark ? #06211f : #ffffff;
+    out property <color> accent-soft: dark ? #123a37 : #d5efec;
+    out property <color> ok: dark ? #58c26a : #2f8a3c;
+    out property <color> warn: dark ? #e0a64a : #b7791f;
+    out property <color> bad: dark ? #ef6b63 : #c2413a;
+
+    public pure function segment(n: int) -> color {
+        if (n == 1) { return dark ? #3cc4b8 : #0b7f77; }
+        if (n == 2) { return dark ? #6f98f2 : #3d6fd8; }
+        if (n == 3) { return dark ? #bd8be3 : #9b59c7; }
+        if (n == 4) { return dark ? #ef8d55 : #d0632a; }
+        if (n == 5) { return dark ? #58c26a : #2f8a3c; }
+        if (n == 6) { return dark ? #e6699f : #c23d7a; }
+        if (n == 7) { return dark ? #93a6c4 : #6a7fa0; }
+        return dark ? #d9bd45 : #b0941c;
+    }
+
+    public pure function status(s: Status) -> color {
+        if (s == Status.running) { return accent; }
+        if (s == Status.paused) { return warn; }
+        if (s == Status.failed) { return bad; }
+        return ok;
+    }
+}

@@ -1,5 +1,5 @@
 <script>
-  import Icon from './Icon.svelte';
+  import logo from '../../packaging/rustle.svg';
   import { api } from './lib/api.js';
 
   let { onsignin } = $props();
@@ -24,7 +24,7 @@
 
 <main class="center">
   <form class="card" onsubmit={submit}>
-    <h1 class="brand"><Icon name="logo" /> Rustle</h1>
+    <h1 class="brand"><img src={logo} alt="" /> Rustle</h1>
     <label>
       Password
       <!-- svelte-ignore a11y_autofocus -->
