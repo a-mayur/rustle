@@ -389,7 +389,12 @@ async fn pause_asks_before_it_deletes_data() {
     );
 
     api.post("/api/downloads", &cookie, url).await;
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let mut downloaded = json!(0);
+    while downloaded == 0 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let job = api.get("/api/downloads/1", &cookie).await;
+        downloaded = job.json::<Value>().await.unwrap()["downloaded"].clone();
+    }
     let refused = api.post("/api/downloads/1/pause", &cookie, json!({})).await;
     assert_eq!(refused.status(), StatusCode::CONFLICT);
     let paused = api
@@ -402,7 +407,7 @@ async fn pause_asks_before_it_deletes_data() {
 #[tokio::test]
 async fn a_pause_is_finished_when_the_browser_goes_away() {
     let mut cfg = server::Config::new(64 * MB);
-    cfg.rate = MB;
+    cfg.rate = MB / 4; // it must not finish during the test
     let src = server::Server::start(cfg, 0);
     let api = start("gone").await;
     let cookie = api.login().await;

@@ -499,6 +499,19 @@ mod tests {
         (Manager::new(engine, &d.join("dl")).unwrap(), d)
     }
 
+    /// The download, as soon as it is as `wanted`. A fixed wait is not enough: Windows, for
+    /// example, needs 2 s to report that a connection was refused.
+    async fn wait_until(m: &Manager, id: i64, wanted: impl Fn(&Job) -> bool) -> Job {
+        for _ in 0..400 {
+            let job = m.get(id).unwrap();
+            if wanted(&job) {
+                return job;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("nothing happened in 20 s: {:?}", m.get(id));
+    }
+
     #[tokio::test]
     async fn a_download_waits_for_the_network() {
         // A free port: nothing answers on it until the server starts.
@@ -509,8 +522,7 @@ mod tests {
         let (m, d) = manager("offline");
         let url = format!("http://127.0.0.1:{port}/f.bin");
         let id = m.add(&url, None, None, None).unwrap().id;
-        tokio::time::sleep(OUTAGE_RETRY * 2).await;
-        let job = m.get(id).unwrap();
+        let job = wait_until(&m, id, |j| j.error.is_some()).await;
         assert_eq!(job.status, JobStatus::Running, "{:?}", job.error);
         assert!(job.error.unwrap().contains("refused"));
 
@@ -519,14 +531,8 @@ mod tests {
         m.resume(id).unwrap();
 
         let _server = Server::start(Config::new(1 << 20), port);
-        for _ in 0..100 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            if m.get(id).unwrap().status == JobStatus::Done {
-                break;
-            }
-        }
-        let job = m.get(id).unwrap();
-        assert_eq!((job.status, job.error), (JobStatus::Done, None));
+        let job = wait_until(&m, id, |j| j.status == JobStatus::Done).await;
+        assert_eq!(job.error, None);
         verify_file(&d.join("dl/f.bin"), 1 << 20);
     }
     #[tokio::test]
@@ -536,14 +542,12 @@ mod tests {
         let s = Server::start(cfg, 0);
         let (m, d) = manager("busy");
         let id = m.add(&s.url("f.bin"), None, None, None).unwrap().id;
-        tokio::time::sleep(OUTAGE_RETRY).await;
-        let job = m.get(id).unwrap();
+        let job = wait_until(&m, id, |j| j.error.is_some()).await;
         assert_eq!(job.status, JobStatus::Running, "{:?}", job.error);
         assert!(job.error.unwrap().contains("503"));
 
         s.set_busy(false);
-        tokio::time::sleep(OUTAGE_RETRY * 4).await;
-        assert_eq!(m.get(id).unwrap().status, JobStatus::Done);
+        wait_until(&m, id, |j| j.status == JobStatus::Done).await;
         verify_file(&d.join("dl/f.bin"), 1 << 20);
     }
 
@@ -561,8 +565,7 @@ mod tests {
         });
         let (m, _) = manager("cut");
         let id = m.add(&url, None, None, None).unwrap().id;
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert_eq!(m.get(id).unwrap().status, JobStatus::Failed);
+        wait_until(&m, id, |j| j.status == JobStatus::Failed).await;
     }
 
     #[tokio::test]

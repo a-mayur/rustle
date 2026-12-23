@@ -306,7 +306,9 @@ async fn pausing_never_deletes_data_unasked() {
     let d = dir("noresume");
     let m = manager(&d);
     let id = m.add(&s.url("f.bin"), None, None, Some(4)).unwrap().id;
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    while m.get(id).unwrap().downloaded == 0 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     let refused = m.pause(id, false).await;
     assert!(
@@ -324,13 +326,21 @@ async fn pausing_never_deletes_data_unasked() {
 #[tokio::test]
 async fn one_download_can_use_32_connections() {
     let mut cfg = Config::new(32 * MB);
-    cfg.rate = MB / 2;
+    cfg.rate = MB / 16;
     let s = Server::start(cfg, 0);
     let d = dir("c32");
     let m = manager(&d);
     let id = m.add(&s.url("f.bin"), None, None, Some(32)).unwrap().id;
-    tokio::time::sleep(Duration::from_millis(1300)).await;
-    assert_eq!(m.get(id).unwrap().active_connections, 32);
+    // Each connection needs 16 s for its part, so all of them run at the same time.
+    let mut most = 0;
+    for _ in 0..100 {
+        most = most.max(m.get(id).unwrap().active_connections);
+        if most == 32 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(most, 32);
     m.remove(id, false).await.unwrap();
 }
 
